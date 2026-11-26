@@ -1,4 +1,4 @@
-"""快手 Web 抓取(浏览器自动化 + 拦截 GraphQL 响应),对标 douyin/fetcher.py。
+"""快手 Web 抓取(浏览器自动化 + 拦截 GraphQL 响应),与 douyin/fetcher.py 保持统一返回契约。
 
 快手 PC 站把数据都打在 POST https://www.kuaishou.com/graphql 上,前端拦截响应即可:
   - 打开 /profile/{userId}      -> visionProfile(资料) + visionProfilePhotoList(作品)
@@ -10,9 +10,23 @@
 """
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
 import re
-from typing import Dict, List, Optional, Set, Tuple
+import time
 
+_log = logging.getLogger("creatorhub.browser.kuaishou")
+from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import quote
+
+from .human_interaction import (
+    DEFAULT_HUMAN_ENGINE,
+    human_click_first,
+    human_fill_first,
+    human_scroll,
+    human_wait,
+)
 from .identity import Identity
 from .manager import BrowserManager
 
@@ -21,8 +35,40 @@ GRAPHQL_API = "/graphql"
 COMMENT_API = "/rest/v/photo/comment/"
 # 作品列表现走 REST(实测 [ks_videos] 只见 /rest/v/profile/feed,无 graphql)
 PROFILE_FEED_API = "/rest/v/profile/feed"
+SEARCH_FEED_API = "/rest/v/search/feed"
 PROFILE_URL = "https://www.kuaishou.com/profile/{uid}"
 PHOTO_URL = "https://www.kuaishou.com/short-video/{pid}"
+SEARCH_URL = "https://www.kuaishou.com/search/video?searchKey={keyword}"
+
+# 快手新版页面把作品流/评论区放在可滚容器里；只读定位最大可滚容器包围盒，
+# 随后将鼠标移入容器并触发拟人惯性滚轮滚动，杜绝 scrollTo / scrollTop 机械跳变。
+_FIND_KS_SCROLL_BOX_JS = """() => {
+  let best = null;
+  let bestRange = 0;
+  for (const el of document.querySelectorAll('main,section,div,ul')) {
+    const style = getComputedStyle(el);
+    if (style.overflowY !== 'auto' && style.overflowY !== 'scroll' && style.overflowY !== 'overlay') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 140 || r.height < 140) continue;
+    const range = (el.scrollHeight || 0) - (el.clientHeight || 0);
+    if (range > 20 && range > bestRange) {
+      best = r;
+      bestRange = range;
+    }
+  }
+  return best ? { x: best.x, y: best.y, width: best.width, height: best.height } : null;
+}"""
+
+
+async def _ks_human_scroll(page) -> None:
+    try:
+        box = await page.evaluate(_FIND_KS_SCROLL_BOX_JS)
+        if isinstance(box, dict) and box.get("width") and box.get("height"):
+            tx, ty = DEFAULT_HUMAN_ENGINE.sample_box_point(box)
+            await DEFAULT_HUMAN_ENGINE.move_mouse(page, tx, ty)
+    except Exception:
+        pass
+    await human_scroll(page, settle=False)
 
 
 def _rf(d: dict, *keys, default=""):
@@ -63,6 +109,61 @@ def _dig_feeds(data: dict) -> list:
     return []
 
 
+def _feed_id(feed: dict) -> str:
+    if not isinstance(feed, dict):
+        return ""
+    photo = feed.get("photo") if isinstance(feed.get("photo"), dict) else feed
+    return str(_rf(photo, "id", "photoId", "photo_id", default="") or "")
+
+
+def _feed_ts(feed: dict) -> int:
+    """从快手 feed 项里取出作品发布时间(秒)。timestamp 是毫秒。"""
+    if not isinstance(feed, dict):
+        return 0
+    photo = feed.get("photo") if isinstance(feed.get("photo"), dict) else feed
+    raw = _rf(photo, "timestamp", "createTime", "create_time", default=0)
+    try:
+        ts = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return ts // 1000 if ts > 10_000_000_000 else ts
+
+
+def _ks_page_reaches_boundary(items: list, known_ids: set, stop_before: int = 0) -> bool:
+    """一整批作品都已见过 / 早于监控起点时,才认为翻到了历史边界。
+
+    置顶作品会把旧 ID 混在首页,不能因为单个旧 ID 就停止(与抖音
+    _page_reaches_boundary)。"""
+    rows = [it for it in items if _feed_id(it)]
+    if not rows:
+        return False
+    if known_ids and all(_feed_id(it) in known_ids for it in rows):
+        return True
+    if stop_before:
+        times = [_feed_ts(it) for it in rows]
+        return bool(times) and all(ts and ts < stop_before for ts in times)
+    return False
+
+
+def _search_feeds(data: dict) -> list:
+    """兼容快手 REST 搜索与 GraphQL 搜索的常见响应外形。"""
+    values = _dig_rest_feeds(data)
+    if values:
+        return values
+    values = _dig_feeds(data)
+    if values:
+        return values
+    payload = (data or {}).get("data") if isinstance(data, dict) else None
+    if isinstance(payload, dict):
+        for key in ("visionSearchPhoto", "searchPhoto", "photoList"):
+            value = payload.get(key)
+            if isinstance(value, dict):
+                values = value.get("feeds") or value.get("list") or []
+                if isinstance(values, list):
+                    return values
+    return []
+
+
 def _dig_profile(data: dict) -> Optional[dict]:
     """从 visionProfile 响应里挖出 userProfile。"""
     d = (data or {}).get("data") or {}
@@ -72,9 +173,11 @@ def _dig_profile(data: dict) -> Optional[dict]:
 
 
 def _dig_comments(data: dict) -> list:
-    """从评论响应里挖出评论数组。兼容两套:
+    """从评论响应里挖出评论数组。兼容多套:
       - REST v2:顶层 rootCommentsV2 / subCommentsV2(现行)
-      - 旧 GraphQL:data.visionCommentList.rootComments(兜底)"""
+      - REST v2:data.rootCommentsV2 / data.comments / data.commentList
+      - 旧 GraphQL:data.visionCommentList / commentListQuery(兜底)
+      - 兜底:递归找任意层级「comment 命名键」下的列表(操作名/层级再变也能挖到)"""
     if not isinstance(data, dict):
         return []
     for key in ("rootCommentsV2", "subCommentsV2", "rootComments"):
@@ -82,24 +185,158 @@ def _dig_comments(data: dict) -> list:
         if isinstance(v, list):
             return v
     d = data.get("data") or {}
-    for key in ("visionCommentList", "commentListQuery"):
-        v = d.get(key)
-        if isinstance(v, dict):
-            rc = v.get("rootComments") or v.get("commentList") or v.get("comments")
-            if isinstance(rc, list):
-                return rc
-    return []
+    if isinstance(d, dict):
+        # 评论字段随版本变,先看 data 下直接挂的列表,再看嵌套容器。
+        for key in ("rootCommentsV2", "subCommentsV2", "rootComments",
+                    "commentList", "comments"):
+            v = d.get(key)
+            if isinstance(v, list):
+                return v
+        for key in ("visionCommentList", "commentListQuery"):
+            v = d.get(key)
+            if isinstance(v, dict):
+                # 2026 详情页 commentListQuery 已切到 rootCommentsV2；旧解析只看
+                # rootComments，导致页面明明显示评论却返回空列表。
+                rc = (v.get("rootCommentsV2") or v.get("rootComments")
+                      or v.get("commentList") or v.get("comments"))
+                if isinstance(rc, list):
+                    return rc
+    found = _comment_lists_under_comment_key(data)
+    return found[0] if found else []
+
+
+def _looks_like_comment(item) -> bool:
+    """判断单个 dict 是否像一条评论(带评论 id + 文本/作者字段)。"""
+    if not isinstance(item, dict):
+        return False
+    has_id = ("commentId" in item or "comment_id" in item)
+    has_text = any(k in item for k in
+                   ("content", "text", "comment", "commentText", "comment_text"))
+    has_author = any(k in item for k in
+                     ("authorName", "author_name", "userName", "user_name", "name"))
+    return has_id and (has_text or has_author)
+
+
+def _comment_lists_under_comment_key(node, depth: int = 0, out: Optional[list] = None) -> list:
+    """递归收集任意层级下的评论数组(评论接口改版兜底):
+      - 键名含 comment 的 dict 列表;或
+      - 首元素本身长得像评论(带 commentId/comment_id)的列表,不管键名。"""
+    if out is None:
+        out = []
+    if depth > 8 or not isinstance(node, (dict, list)):
+        return out
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+                if ("comment" in str(k).lower()
+                        or _looks_like_comment(v[0])):
+                    out.append(v)
+                    continue
+            _comment_lists_under_comment_key(v, depth + 1, out)
+    else:
+        for item in node:
+            _comment_lists_under_comment_key(item, depth + 1, out)
+    return out
+
+
+async def fetch_ks_search(mgr: BrowserManager, identity: Identity, keyword: str,
+                          known_ids: Set[str], max_scrolls: int = 12,
+                          settle_ms: int = 1800, block_media: bool = True,
+                          stagnant_limit: int = 3
+                          ) -> Tuple[List[dict], str]:
+    """打开快手搜索页并拦截页面签名后的 REST/GraphQL 搜索响应。"""
+    collected: Dict[str, dict] = {}
+    error = ""
+    api_seen: List[str] = []
+    page = await mgr.new_page(identity, block_media)
+
+    async def on_response(resp):
+        url = resp.url
+        is_rest = SEARCH_FEED_API in url
+        is_graphql = GRAPHQL_API in url
+        if not is_rest and not is_graphql:
+            return
+        operation = ""
+        if is_graphql:
+            try:
+                post_data = resp.request.post_data or ""
+                match = re.search(r'"operationName"\s*:\s*"([^"]+)"', post_data)
+                operation = match.group(1) if match else ""
+            except Exception:
+                pass
+            if operation not in {"visionSearchPhoto", "visionSearchPhotoV2"}:
+                return
+        if len(api_seen) < 40:
+            api_seen.append(
+                f"{resp.status} {'gql:' + (operation or '?') if is_graphql else SEARCH_FEED_API}")
+        try:
+            data = await resp.json()
+        except Exception:
+            return
+        for raw in _search_feeds(data):
+            if not isinstance(raw, dict):
+                continue
+            feed = raw if isinstance(raw.get("photo"), dict) else {
+                "photo": raw,
+                "author": raw.get("author") or raw.get("user") or {},
+            }
+            photo_id = _feed_id(feed)
+            if photo_id:
+                collected.setdefault(photo_id, feed)
+
+    page.on("response", on_response)
+    final_url = ""
+    try:
+        await page.goto(
+            SEARCH_URL.format(keyword=quote(keyword, safe="")),
+            wait_until="domcontentloaded", timeout=30000)
+        await human_wait(page, settle_ms)
+        stagnant = 0
+        for _ in range(max(1, min(40, int(max_scrolls or 1)))):
+            before = len(collected)
+            await _ks_human_scroll(page)
+            await human_wait(page, settle_ms)
+            if len(collected) == before:
+                stagnant += 1
+                if collected and stagnant >= max(
+                        1, min(8, int(stagnant_limit or 1))):
+                    break
+            else:
+                stagnant = 0
+        final_url = page.url
+        if not collected:
+            if "passport" in final_url or "/login" in final_url:
+                error = "logged_out:登录态失效,请重新登录"
+            else:
+                error = "未拦截到快手搜索结果(关键词可能无结果或页面接口已调整)"
+    except Exception as exc:
+        error = f"打开快手搜索页失败: {exc!r}"
+    finally:
+        try:
+            await page.close()
+        except Exception:
+            pass
+
+    if not collected:
+        _log.warning("快手搜索未拦截到结果: final_url=%s api_seen=%d", final_url, len(api_seen))
+        _log.debug("快手搜索 api_seen=%s", api_seen[:40])
+    return [feed for photo_id, feed in collected.items()
+            if photo_id not in known_ids], error
 
 
 async def fetch_ks_videos(mgr: BrowserManager, identity: Identity, user_id: str,
                           known_ids: Set[str], max_scrolls: int = 12,
                           settle_ms: int = 1800, block_media: bool = True,
-                          open_url: str = ""
+                          open_url: str = "", stop_before: int = 0,
+                          min_scrolls: int = 2
                           ) -> Tuple[List[dict], Optional[dict], str]:
     """打开创作者主页并下滑,拦截 GraphQL 收集作品 feeds。
     返回 (新作品 feed 列表, 作者 userProfile dict, error)。
-    open_url 非空时直接打开它(如站内「我」入口解析出的自己主页链接)。"""
+    open_url 非空时直接打开它(如站内「我」入口解析出的自己主页链接)。
+    stop_before>0 时,翻到整页都早于该时间戳(秒)即停止,用于历史回填边界;
+    min_scrolls 保证至少真实滚动几次,避免首屏置顶旧作品直接截断扫描。"""
     collected: Dict[str, dict] = {}
+    pages: List[List[dict]] = []   # 每批响应新增的作品(边界判断用,同抖音 post_pages)
     author: Optional[dict] = None
     error = ""
     api_seen: list = []          # 诊断:看到的 GraphQL operation + 其它响应路径
@@ -116,6 +353,7 @@ async def fetch_ks_videos(mgr: BrowserManager, identity: Identity, user_id: str,
             except Exception:
                 return
             items = _dig_rest_feeds(data)
+            batch: List[dict] = []
             for it in items:
                 photo = it.get("photo") if isinstance(it, dict) else None
                 if not isinstance(photo, dict):
@@ -123,11 +361,15 @@ async def fetch_ks_videos(mgr: BrowserManager, identity: Identity, user_id: str,
                 pid = str(_rf(photo, "id", "photoId", "photo_id", default=""))
                 if not pid:
                     continue
+                if pid not in collected:
+                    batch.append(it)
                 collected[pid] = it       # 整项带 photo,交 _norm_ks_work 统一归一
                 if not feed_sample:
                     feed_sample.append("photo=" + str(photo)[:1100])   # 核对 photo 字段名
                 if author is None and it.get("author"):
                     author = {"profile": it["author"]}
+            if batch:
+                pages.append(batch)
             return
         if GRAPHQL_API in resp.url:
             # GraphQL 都打到 /graphql,operationName 在请求体里 —— 取出来看到底发了哪些查询
@@ -150,13 +392,18 @@ async def fetch_ks_videos(mgr: BrowserManager, identity: Identity, user_id: str,
             data = await resp.json()
         except Exception:
             return
+        batch = []
         for feed in _dig_feeds(data):
             photo = (feed.get("photo") or {}) if isinstance(feed, dict) else {}
             pid = str(photo.get("id") or feed.get("id") or "")
             if pid:
+                if pid not in collected:
+                    batch.append(feed)
                 collected[pid] = feed
                 if author is None and feed.get("author"):
                     author = {"profile": feed["author"]}
+        if batch:
+            pages.append(batch)
         up = _dig_profile(data)
         if up and author is None:
             author = up
@@ -166,14 +413,20 @@ async def fetch_ks_videos(mgr: BrowserManager, identity: Identity, user_id: str,
     try:
         await page.goto(open_url or PROFILE_URL.format(uid=user_id),
                         wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(settle_ms)
+        await human_wait(page, settle_ms)
         stagnant = 0
-        for _ in range(max_scrolls):
-            if known_ids & set(collected.keys()):     # 翻到旧内容了
-                break
+        min_scrolls = max(1, min(min_scrolls, max_scrolls))
+        for scroll_index in range(max_scrolls):
             before = len(collected)
-            await page.mouse.wheel(0, 4000)
-            await page.wait_for_timeout(settle_ms)
+            pages_before = len(pages)
+            await _ks_human_scroll(page)
+            await human_wait(page, settle_ms)
+            fresh_pages = pages[pages_before:]
+            boundary = any(_ks_page_reaches_boundary(p, known_ids, stop_before)
+                           for p in fresh_pages)
+            # 至少真实滚动几次,避免首屏里一个置顶旧作品直接截断扫描。
+            if scroll_index + 1 >= min_scrolls and boundary:
+                break
             if len(collected) == before:
                 stagnant += 1
                 if stagnant >= 2:
@@ -195,11 +448,10 @@ async def fetch_ks_videos(mgr: BrowserManager, identity: Identity, user_id: str,
             pass
 
     if not collected:
-        print(f"[ks_videos] user_id={user_id!r} open_url={open_url!r} "
-              f"final_url={final_url} api_seen({len(api_seen)})={api_seen[:40]}")
-    # REST feed 命中但可能字段没对齐:打样本便于核对 _rest_item_to_feed
+        _log.warning("快手主页未拦截到作品: final_url=%s api_seen=%d", final_url, len(api_seen))
+        _log.debug("快手主页 api_seen=%s", api_seen[:40])
     if feed_sample:
-        print(f"[ks_videos] feed_sample={feed_sample[0]}")
+        _log.debug("快手 REST feed 样本长度=%d", len(feed_sample[0]))
 
     new_items = [feed for pid, feed in collected.items() if pid not in known_ids]
     return new_items, author, error
@@ -213,15 +465,48 @@ async def fetch_ks_comments(mgr: BrowserManager, identity: Identity, photo_id: s
     返回 (新评论原始列表, error)。"""
     collected: Dict[str, dict] = {}
     error = ""
+    api_seen: list = []       # 诊断:详情页发出的 xhr/fetch 响应路径(核对评论接口是否变更)
+    gql_shape: list = []      # 诊断:graphql 响应的 operationName + data 顶层键(定位评论结构)
+    gql_sample: list = []     # 诊断:疑似评论 graphql 响应的截断 JSON(定位字段层级)
     page = await mgr.new_page(identity, block_media)
 
     async def on_response(resp):
-        if COMMENT_API not in resp.url and GRAPHQL_API not in resp.url:
+        url = resp.url
+        is_graphql = GRAPHQL_API in url
+        is_rest_comment = "/comment" in url.lower()
+        # 快手评论现走 REST v2(/rest/v/photo/comment/*),也可能回退 graphql;
+        # 其它 xhr/fetch 路径只记录诊断,便于评论接口改版时核对。
+        if "kuaishou.com" in url and resp.request.resource_type in ("xhr", "fetch"):
+            if len(api_seen) < 60:
+                p = url.split("?")[0].split("kuaishou.com")[-1]
+                api_seen.append(f"{resp.status} {p}")
+        if not is_graphql and not is_rest_comment:
             return
+        operation = ""
+        if is_graphql:
+            try:
+                post_data = resp.request.post_data or ""
+                match = re.search(r'"operationName"\s*:\s*"([^"]+)"', post_data)
+                operation = match.group(1) if match else ""
+            except Exception:
+                pass
         try:
             data = await resp.json()
         except Exception:
             return
+        if is_graphql and len(gql_shape) < 40:
+            d = data.get("data") if isinstance(data, dict) else None
+            keys = list(d.keys()) if isinstance(d, dict) else []
+            gql_shape.append(f"{operation or '?'}->{keys}")
+            # 疑似评论的响应,截断存一份原始 JSON 便于核对字段层级。
+            if len(gql_sample) < 6 and (
+                    "comment" in operation.lower()
+                    or any("comment" in str(k).lower() for k in keys)):
+                try:
+                    gql_sample.append(
+                        f"{operation or '?'}:{json.dumps(d, ensure_ascii=False)[:800]}")
+                except Exception:
+                    pass
         for c in _dig_comments(data):
             cid = str((c or {}).get("comment_id") or (c or {}).get("commentId")
                       or (c or {}).get("id") or "")
@@ -229,24 +514,24 @@ async def fetch_ks_comments(mgr: BrowserManager, identity: Identity, photo_id: s
                 collected[cid] = c
 
     page.on("response", on_response)
+    final_url = ""
     try:
         await page.goto(PHOTO_URL.format(pid=photo_id),
                         wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(settle_ms)
+        # 详情页比主页重(视频播放器 + 评论区异步渲染),多等一拍让首屏评论请求发出
+        await human_wait(page, settle_ms + 1200)
         stagnant = 0
         for _ in range(max_scrolls):
             before = len(collected)
-            try:
-                await page.evaluate("() => window.scrollBy(0, document.body.scrollHeight)")
-            except Exception:
-                pass
-            await page.wait_for_timeout(settle_ms)
+            await _ks_human_scroll(page)
+            await human_wait(page, settle_ms)
             if len(collected) == before:
                 stagnant += 1
                 if stagnant >= 2:
                     break
             else:
                 stagnant = 0
+        final_url = page.url
     except Exception as e:
         error = f"打开作品页失败: {e!r}"
     finally:
@@ -256,7 +541,13 @@ async def fetch_ks_comments(mgr: BrowserManager, identity: Identity, photo_id: s
             pass
 
     if not collected and not error:
-        error = "未拦截到评论(可能未登录/评论区未加载/作品无评论)"
+        if "passport" in final_url or "/login" in final_url:
+            error = "logged_out:登录态失效,请重新登录"
+        else:
+            _log.warning("快手详情页未拦截到评论: photo_id=%r final_url=%s", photo_id, final_url)
+            _log.debug("快手评论诊断: api_seen=%s gql_shape=%s", api_seen, gql_shape)
+            sample = gql_sample[0][:600] if gql_sample else "无"
+            error = f"未拦截到评论; 评论响应样本={sample}"
     new = [c for cid, c in collected.items() if cid not in known_cids]
     return new, error
 
@@ -326,6 +617,32 @@ def _extract_rest_profile(data: dict):
     快手该接口字段未知,这里多形状兜底;并把扁平计数归并进 ownerCount。"""
     if not isinstance(data, dict):
         return None, []
+    # 2026 /rest/v/profile/get 当前直接返回扁平字段：
+    # {eid,userName,userId,userDefineId,userHead,fans,follows,...}。
+    # eid 才是 /profile/{id} 可用的公开 id；数字 userId 不能直开主页。
+    if data.get("result") in (1, "1") and (
+            data.get("userName") or data.get("user_name")):
+        public_id = (data.get("eid") or data.get("encryptedUserId")
+                     or data.get("user_id") or "")
+        display_id = (data.get("userDefineId") or data.get("kwaiId")
+                      or data.get("userId") or "")
+        profile = {
+            "user_id": str(public_id or ""),
+            "user_name": data.get("userName") or data.get("user_name") or "",
+            "kwaiId": str(display_id or ""),
+            "eid": str(public_id or ""),
+            "gender": data.get("sex") or data.get("gender") or "",
+            "headurl": (data.get("userHead") or data.get("headurl")
+                        or data.get("headUrl") or ""),
+        }
+        counts = {
+            "fan": data.get("fans", data.get("fan", 0)),
+            "follow": data.get("follows", data.get("follow", 0)),
+            "like": data.get("like", data.get("likes", 0)),
+            "photo_public": data.get(
+                "photo_public", data.get("photoCount", data.get("photo", 0))),
+        }
+        return {"profile": profile, "ownerCount": counts}, list(data.keys())
     # 1) 已是 graphql 形状
     up = data.get("userProfile")
     if isinstance(up, dict) and up.get("profile"):
@@ -340,7 +657,7 @@ def _extract_rest_profile(data: dict):
             # 扁平计数兜底
             flat = {k: c.get(k) or data.get(k) for k in
                     ("fan", "photo", "photo_public", "follow", "fanCount",
-                     "photoCount", "follower")}
+                     "photoCount", "follower", "fans", "follows")}
             merged = {**{k: v for k, v in flat.items() if v is not None}, **oc}
             return {"profile": c, "ownerCount": merged}, list(c.keys())
     # 3) 顶层就是扁平 profile
@@ -383,6 +700,114 @@ def _harvest_self(node, uid: str, out: list, depth: int = 0):
             _harvest_self(v, uid, out, depth + 1)
 
 
+_KS_WEB_ORIGIN = "https://www.kuaishou.com/"
+_KS_LOGIN_BUTTON_SELECTORS = (
+    'span[role="button"]:has-text("登录")',
+    'button:has-text("登录")',
+    '[class*="login-button"]',
+    '[class*="login-btn"]',
+)
+_KS_LOGIN_PROMPT_TEXTS = frozenset({
+    "登录",
+    "立即登录",
+    "登录/注册",
+    "登录注册",
+    "请登录",
+    "去登录",
+    "扫码登录",
+})
+
+
+def _is_ks_web_auth_cookie(name: str) -> bool:
+    """判断是否为 www.kuaishou.com 实际携带的主站登录会话令牌 Cookie。"""
+    clean = str(name or "").strip()
+    return (
+        clean in {"passToken", "web_st", "kuaishou.server.web_st"}
+        or (clean.startswith("kuaishou.server.") and clean.endswith("_st"))
+        or clean.endswith(".webday7_st")
+        or clean.endswith(".web_st")
+    )
+
+
+def _cookie_applies_to_ks_web(cookie: dict, now: float) -> bool:
+    """判断单条 Cookie 是否未过期且会被浏览器发往 www.kuaishou.com。"""
+    if not isinstance(cookie, dict):
+        return False
+    val = str(cookie.get("value") or "").strip()
+    if not val:
+        return False
+    exp = cookie.get("expires")
+    if exp is not None and not isinstance(exp, bool):
+        try:
+            exp_ts = float(exp)
+            if exp_ts > 0 and exp_ts <= now:
+                return False
+        except (TypeError, ValueError):
+            pass
+    dom = str(cookie.get("domain") or "").strip().lower()
+    if not dom:
+        return True
+    if dom.startswith("."):
+        root = dom.lstrip(".")
+        return "www.kuaishou.com" == root or "www.kuaishou.com".endswith("." + root)
+    return dom == "www.kuaishou.com"
+
+
+async def _read_ks_web_cookies(context) -> Tuple[List[dict], bool]:
+    """读取当前上下文里未过期且作用于 www.kuaishou.com 的 Cookie。
+
+    不能直接用全域名 ``context.cookies()`` 判定主站是否登录：快手主站
+    ``kuaishou.server.webday7_st`` / ``.kuaishou.com userId`` 约 7 天过期，
+    但 ``id.kuaishou.com`` 下的 ``passToken`` / ``userId`` 仍可能未过期且
+    不会被浏览器发往 ``www.kuaishou.com``。
+    """
+    now = time.time()
+    try:
+        try:
+            raw = await context.cookies([_KS_WEB_ORIGIN])
+        except TypeError:
+            raw = await context.cookies()
+    except Exception:
+        return [], False
+    return [c for c in (raw or []) if _cookie_applies_to_ks_web(c, now)], True
+
+
+async def _detect_ks_login_prompt(page) -> Optional[bool]:
+    """检测快手主站页面是否明确处于未登录态（跳登录页或显示可见登录入口）。"""
+    try:
+        url = (page.url or "").lower()
+        if "passport.kuaishou.com" in url or "id.kuaishou.com" in url or "/login" in url:
+            return True
+    except Exception:
+        pass
+    saw_check = False
+    try:
+        loc = page.locator('[role="button"].sidebar-login-button')
+        cnt = await loc.count()
+        saw_check = True
+        for idx in range(min(cnt, 4)):
+            if await loc.nth(idx).is_visible():
+                return True
+    except Exception:
+        pass
+    for selector in _KS_LOGIN_BUTTON_SELECTORS:
+        try:
+            loc = page.locator(selector)
+            cnt = await loc.count()
+            saw_check = True
+            for idx in range(min(cnt, 6)):
+                cand = loc.nth(idx)
+                if not await cand.is_visible():
+                    continue
+                raw_text = await cand.inner_text()
+                norm_text = re.sub(r"\s+", "", raw_text or "")
+                if norm_text in _KS_LOGIN_PROMPT_TEXTS:
+                    return True
+        except Exception:
+            continue
+    return False if saw_check else None
+
+
 async def fetch_ks_self_profile(mgr: BrowserManager, identity: Identity,
                                 timeout_ms: int = 15000, block_media: bool = False
                                 ) -> Tuple[dict, str]:
@@ -397,26 +822,38 @@ async def fetch_ks_self_profile(mgr: BrowserManager, identity: Identity,
     logged_out = False
     has_login_btn = None
     attempts: List[str] = []
+    profile_seen = asyncio.Event()
 
-    # 先取 cookie(在导航前就绪,这样响应监听里能用 uid 匹配)
-    uid_cookie = ""
-    try:
-        cks0 = await page.context.cookies()
-        names0 = {c["name"] for c in cks0}
-        uid_cookie = next((c.get("value", "") for c in cks0 if c["name"] == "userId"), "")
-    except Exception:
-        names0 = set()
-    if "passToken" not in names0 and not uid_cookie:
-        logged_out = True
+    # 先取 www.kuaishou.com 作用域下未过期的 Cookie（在导航前就绪，供响应监听匹配 uid）
+    web_cks0, cookies_checked = await _read_ks_web_cookies(page.context)
+    has_web_auth = any(_is_ks_web_auth_cookie(c.get("name", "")) for c in web_cks0)
+    uid_cookie = next(
+        (str(c.get("value") or "") for c in web_cks0
+         if c.get("name") == "userId" and c.get("value")),
+        "",
+    )
 
     hits: list = []          # 含本人 uid 的响应里抽出的 profile 候选
     hit_urls: list = []      # 命中响应的 URL(诊断用)
 
     async def on_response(resp):
-        if not uid_cookie or len(hits) >= 3:
-            return
+        nonlocal result
         rt = resp.request.resource_type
         if rt not in ("xhr", "fetch", "document"):
+            return
+        # 首屏自己的 profile/get 请求由快手页面签过名；直接复用这个响应。
+        # 在 page.evaluate 里另发同 URL 会被 result=50「签名验证失败」拒绝。
+        if "/rest/v/profile/get" in resp.url:
+            try:
+                payload = await resp.json()
+            except Exception:
+                payload = None
+            up, keys = _extract_rest_profile(payload or {})
+            attempts.append(f"captured_rest:top_keys={keys[:14]}")
+            if up and up.get("profile"):
+                result = up
+                profile_seen.set()
+        if not uid_cookie or len(hits) >= 3:
             return
         try:
             txt = await resp.text()
@@ -447,38 +884,41 @@ async def fetch_ks_self_profile(mgr: BrowserManager, identity: Identity,
         return up if (up and up.get("profile")) else None
 
     try:
-        await page.goto("https://www.kuaishou.com", wait_until="domcontentloaded",
+        await page.goto("https://www.kuaishou.com/new-reco",
+                        wait_until="domcontentloaded",
                         timeout=30000)
-        await page.wait_for_timeout(3000)     # 等头部自身信息接口回来
         try:
-            has_login_btn = await page.get_by_text(
-                "登录", exact=True).first.is_visible(timeout=1200)
-        except Exception:
-            has_login_btn = None
+            await asyncio.wait_for(profile_seen.wait(), timeout=4.0)
+        except asyncio.TimeoutError:
+            await human_wait(page, 500)
+        has_login_btn = await _detect_ks_login_prompt(page)
 
-        # ① 主路径:直接调本人资料 REST 接口 /rest/v/profile/get
+        # ① 主路径:使用页面首屏已经签名的 /rest/v/profile/get 响应。
         self3x = ""
-        try:
-            rp = await page.evaluate(_KS_REST_PROFILE_JS)
-        except Exception as e:
-            rp = {"__err": repr(e)}
-        up, top_keys = _extract_rest_profile(rp or {})
-        attempts.append(f"rest:method={(rp or {}).get('__method')},top_keys={top_keys[:12]}"
-                        + (f",err={rp.get('__err')}" if (rp or {}).get("__err") else ""))
-        if up and up.get("profile"):
-            pf = up["profile"]
-            result = up
+        if result and result.get("profile"):
+            pf = result["profile"]
             # 真实 web profile id 是 3x... 形式,可能落在 user_id / eid / kwaiId 任一字段,
             # 直接扫描所有字符串值找 3x 开头的那个
             self3x = next((str(v) for v in pf.values()
                            if isinstance(v, str) and v.startswith("3x")), "")
-            attempts.append(f"rest_profile:name={pf.get('user_name') or pf.get('userName') or pf.get('name') or '-'},"
+            attempts.append(f"captured_profile:name={pf.get('user_name') or pf.get('userName') or pf.get('name') or '-'},"
                             f"3x={self3x or '-'},pf_keys={list(pf.keys())[:14]}")
 
         # ② 用真实 3x id 调 visionProfile 拿权威资料(含正确头像 + 粉丝/作品数,字段对齐)
         if self3x:
             full = await _vp(self3x)
             if full and full.get("profile"):
+                captured = (result or {}).get("profile") or {}
+                captured_counts = (result or {}).get("ownerCount") or {}
+                # visionProfile 当前不回显用户自定义快手号；保留首屏
+                # profile/get 的快手号、性别、关注和获赞，避免补全资料时丢失。
+                for key in ("kwaiId", "gender"):
+                    if captured.get(key) and not full["profile"].get(key):
+                        full["profile"][key] = captured[key]
+                full_counts = full.setdefault("ownerCount", {})
+                for key in ("follow", "like"):
+                    if key in captured_counts and key not in full_counts:
+                        full_counts[key] = captured_counts[key]
                 result = full      # graphql 字段与 parse_self_user 完全对齐(头像=headurl)
 
         # ③ 兜底:用"含本人 uid 的响应"里 harvest 出的 3x id / 资料
@@ -495,10 +935,22 @@ async def fetch_ks_self_profile(mgr: BrowserManager, identity: Identity,
             if not result and (best["profile"].get("user_name")
                                or best["profile"].get("headurl")):
                 result = best
+
+        web_cks_after, cookies_checked_after = await _read_ks_web_cookies(page.context)
+        if cookies_checked_after:
+            has_web_auth = any(
+                _is_ks_web_auth_cookie(c.get("name", "")) for c in web_cks_after
+            )
+            cookies_checked = True
+
         if has_login_btn is True:
             # uid/passToken 可能仍保存在本地但已被服务端撤销；真实页面显示登录时
             # 不接受 REST、GraphQL 或首页缓存中的旧资料。
             result = {}
+            logged_out = True
+        elif not result and cookies_checked and not has_web_auth:
+            # 页面成功打开但无资料返回，且 www.kuaishou.com 已无有效会话令牌
+            # （例如 7 天 webday7_st 到期，仅剩 id.kuaishou.com 的 passToken）。
             logged_out = True
     except Exception as e:
         error = f"{e!r}"
@@ -509,12 +961,14 @@ async def fetch_ks_self_profile(mgr: BrowserManager, identity: Identity,
             pass
 
     if not result:
-        if logged_out:
+        if logged_out and not error:
             error = "logged_out"
         elif not error:
             error = "no_profile_data"
-        print(f"[ks_self_profile] 未拿到资料; err={error}; login_btn={has_login_btn}; uid_cookie={uid_cookie!r}; "
-              f"hit_urls={hit_urls[:6]}; attempts={attempts}")
+        _log.warning(
+            "快手本人资料未获取: err=%s login_btn=%s web_auth=%s hit_urls=%s",
+            error, has_login_btn, has_web_auth if cookies_checked else None, hit_urls[:6],
+        )
     return result, error
 
 
@@ -586,12 +1040,12 @@ async def post_ks_comment(mgr: BrowserManager, identity: Identity, photo_id: str
     try:
         await page.goto(PHOTO_URL.format(pid=photo_id),
                         wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(settle_ms)
+        await human_wait(page, settle_ms)
         if "passport" in page.url or "/login" in page.url:
             return False, "logged_out:账号未登录,无法发评论"
 
         try:
-            await page.evaluate("() => window.scrollBy(0, 600)")
+            await human_scroll(page, distance=520, settle=False)
             await page.wait_for_selector(",".join(_COMMENT_INPUT), timeout=8000,
                                          state="attached")
         except Exception:
@@ -609,17 +1063,15 @@ async def post_ks_comment(mgr: BrowserManager, identity: Identity, photo_id: str
         if editor is None:
             return False, "未找到评论输入框(评论区可能未加载/被关闭/页面改版)"
 
-        await editor.click(timeout=timeout_ms)
-        await page.wait_for_timeout(300)
-        await page.keyboard.type(content, delay=40)
-        await page.wait_for_timeout(600)
+        await DEFAULT_HUMAN_ENGINE.type_text(editor, content, page=page, timeout=timeout_ms)
+        await human_wait(page, 500)
 
         sent = False
         for sel in _COMMENT_SUBMIT:
             try:
                 btn = page.locator(sel).first
                 if await btn.count() and await btn.is_enabled():
-                    await btn.click(timeout=3000)
+                    await DEFAULT_HUMAN_ENGINE.click_locator(btn, page=page, timeout=3000)
                     sent = True
                     break
             except Exception:
@@ -636,7 +1088,7 @@ async def post_ks_comment(mgr: BrowserManager, identity: Identity, photo_id: str
         for _ in range(27):       # 等提交接口回包,最多 ~8s
             if pub["seen"]:
                 break
-            await page.wait_for_timeout(300)
+            await human_wait(page, 300)
 
         if pub["seen"]:
             if pub["ok"]:
@@ -648,9 +1100,7 @@ async def post_ks_comment(mgr: BrowserManager, identity: Identity, photo_id: str
         return False, f"发评论异常: {e!r}"
     finally:
         try:
-            if ctx is not None:
-                await ctx.close()
-            else:
+            if page is not None and not page.is_closed():
                 await page.close()
         except Exception:
             pass

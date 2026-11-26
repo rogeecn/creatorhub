@@ -20,7 +20,7 @@ from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlparse
 
 from .identity import Identity
-from .proxy import ProxyPlan, Socks5AuthRelay
+from .proxy import HttpProxyAuthRelay, ProxyPlan, Socks5AuthRelay
 
 
 _OWNER_FILE = ".creatorhub-cdp-owner.json"
@@ -28,6 +28,108 @@ _WEBRTC_PROXY_ARGS = (
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
 )
+
+# Chrome 会在用户数据目录被占用时创建以下锁文件。使用同一目录再次启动
+# Chrome 不会创建第二个浏览器，而是把 URL 转发给现有进程后立即退出
+# （标准输出通常包含“正在现有的浏览器会话中打开”）。此时 Playwright 会
+# 报告 TargetClosedError；如果继续重试，每次都会在现有窗口中增加一个空白页。
+# 启动前先检查原生锁，将外部或残留的浏览器识别为 Profile 冲突，避免误判为
+# 临时 CDP 端口竞争。
+_CHROME_PROFILE_LOCK_FILES = ("lockfile", "SingletonLock")
+
+
+def _singleton_lock_is_live(path: Path, profile_dir: Path) -> bool:
+    """检查 Chromium 的 POSIX SingletonLock 符号链接是否仍由活动进程持有。"""
+    if not path.is_symlink():
+        return False
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return False
+    # Chromium 将链接命名为 ``<host>-<pid>``。所有者 PID 已退出时视为残留
+    # 链接并忽略；进程仍存在时继续保护 Profile。没有 /proc 的系统上，只要
+    # PID 仍存活就保守地视为所有者（该符号链接仅由 Chromium 使用）。
+    match = re.search(r"-(\d+)$", str(target))
+    if match is None:
+        return True
+    try:
+        pid = int(match.group(1))
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+    if platform.system() == "Linux":
+        try:
+            command = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+            command_text = command.replace(b"\0", b" ").decode(
+                "utf-8", "replace")
+            profile_key = os.path.normcase(str(profile_dir.resolve()))
+            command_key = os.path.normcase(command_text)
+            return profile_key in command_key
+        except (OSError, UnicodeError):
+            return False
+    return True
+
+
+def profile_is_locked(profile_dir: str | os.PathLike[str] | Path) -> bool:
+    """检查 Chrome 当前是否持有 *profile_dir* 的原生锁。
+
+    此处使用操作系统的文件锁原语，而不是简单判断文件是否存在。Chrome
+    崩溃后可能留下残留锁文件，因此未被进程打开的文件可以安全复用；Windows
+    的打开句柄或 POSIX 的咨询锁仍然表示 Profile 正在被占用。
+    """
+    root = Path(profile_dir)
+    for name in _CHROME_PROFILE_LOCK_FILES:
+        path = root / name
+        # Linux/macOS 上的 ``SingletonLock`` 是符号链接，通常指向特意不
+        # 存在的 ``host-pid`` 目标；使用 lexists 才能在这种情况下看到锁。
+        if not os.path.lexists(path):
+            continue
+        if name == "SingletonLock" and path.is_symlink():
+            if _singleton_lock_is_live(path, root):
+                return True
+            continue
+        handle = None
+        try:
+            # Windows Chrome 会以禁止共享的方式打开 ``lockfile``；Chrome
+            # 运行时再次以读写方式打开会触发 PermissionError。POSIX 上可以
+            # 正常打开，再由下面的 flock 检测咨询锁。
+            handle = path.open("r+b", buffering=0)
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                except (OSError, IOError):
+                    return True
+                finally:
+                    with suppress(Exception):
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except (OSError, IOError):
+                    return True
+                finally:
+                    with suppress(Exception):
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            # 文件存在但没有锁时属于残留标记，不应仅因上次 Chrome 崩溃就阻止启动。
+        except FileNotFoundError:
+            # SingletonLock 符号链接可能在检查和打开之间消失。
+            continue
+        except (PermissionError, OSError, IOError):
+            # Windows 上 PermissionError 通常表示 Chrome 已打开 lockfile。
+            # 其他访问错误也保守地视为占用，否则启动可能把标签页转发给未知进程。
+            return True
+        finally:
+            if handle is not None:
+                with suppress(Exception):
+                    handle.close()
+    return False
 
 
 class CdpLaunchError(RuntimeError):
@@ -96,7 +198,8 @@ class ChromeLocator:
 
 def chrome_launch_args(
         profile_dir: Path, port: int,
-        proxy_server: str = "") -> list[str]:
+        proxy_server: str = "",
+        *, locale: str = "", accept_lang: str = "") -> list[str]:
     """Build the minimal native Chrome argument set used by the CDP backend."""
     port = int(port)
     if not (1 <= port <= 65535):
@@ -107,13 +210,22 @@ def chrome_launch_args(
         f"--remote-debugging-port={port}",
         "--no-first-run",
         "--no-default-browser-check",
-        # Routine account tasks reuse one headed page in the background.
-        # Login/explicit-open flows restore the same window when required.
+        "--disable-session-crashed-bubble",
         "--start-minimized",
     ]
+    loc = str(locale or "").strip()
+    if loc:
+        args.append(f"--lang={loc}")
+        acc_lang = str(accept_lang or "").strip() or (
+            loc if "-" not in loc else f"{loc},{loc.split('-', 1)[0]}"
+        )
+        args.append(f"--accept-lang={acc_lang}")
     if proxy_server:
         args.append(f"--proxy-server={proxy_server}")
-        args.extend(_WEBRTC_PROXY_ARGS)
+    else:
+        # 仅绕过内置视频号本地桥接拦截域名，保留宿主真实网络或本机系统代理直连能力
+        args.append("--proxy-bypass-list=channels.weixin.qq.com")
+    args.extend(_WEBRTC_PROXY_ARGS)
     args.append("about:blank")
     return args
 
@@ -145,7 +257,7 @@ class XhsCdpSession:
     context: Any
     owned: OwnedChromeProcess
     proxy_signature: str = "direct"
-    relay: Socks5AuthRelay | None = None
+    relay: HttpProxyAuthRelay | Socks5AuthRelay | None = None
     last_used: float = 0.0
     auth_controller: CdpProxyAuthController | None = None
 
@@ -390,15 +502,27 @@ class XhsCdpBackend:
             profile_dir, Path(executable).resolve(), proxy_plan)
         if recovered is not None:
             return recovered
-        relay: Socks5AuthRelay | None = None
+        # 外部打开的浏览器（或没有所有者标记的旧版 CreatorHub 进程）仍可能
+        # 占用该 Profile。Chrome 会将每次启动转发给它并退出，因此在创建进程
+        # 前直接报冲突，避免不断累积空白标签页。
+        if profile_is_locked(profile_dir):
+            # 刚关闭的 Chromium 可能需要短暂时间释放 Profile 句柄，先留出窗口。
+            await self.sleep(0.25)
+        if profile_is_locked(profile_dir):
+            raise CdpProfileConflictError(
+                f"Chrome profile is already in use: {profile_dir}")
+        relay: HttpProxyAuthRelay | Socks5AuthRelay | None = None
         process = None
         browser = None
         marker_path = profile_dir / _OWNER_FILE
         try:
             proxy_server = ""
             if proxy_plan is not None:
-                if proxy_plan.scheme == "socks5" and proxy_plan.authenticated:
-                    relay = Socks5AuthRelay(proxy_plan)
+                if proxy_plan.authenticated:
+                    if proxy_plan.scheme == "socks5":
+                        relay = Socks5AuthRelay(proxy_plan)
+                    else:
+                        relay = HttpProxyAuthRelay(proxy_plan)
                     relay_port = await relay.start()
                     proxy_server = proxy_plan.chrome_server(relay_port)
                 else:
@@ -408,8 +532,10 @@ class XhsCdpBackend:
             for attempt in range(3):
                 port = int(self.port_selector())
                 args = [str(Path(executable)), *chrome_launch_args(
-                    profile_dir, port, proxy_server)]
-                process = self.process_factory(args)
+                    profile_dir, port, proxy_server,
+                    locale=getattr(identity, "locale", ""),
+                    accept_lang=getattr(identity, "fp_accept_languages", ""))]
+                process = self._launch_with_identity_env(args, identity)
                 started_at = datetime.now(timezone.utc).isoformat()
                 owned = OwnedChromeProcess(
                     pid=int(process.pid),
@@ -428,6 +554,14 @@ class XhsCdpBackend:
                     await self._stop_process(process)
                     self._remove_owned_marker(marker_path, owned.pid)
                     process = None
+                    # Profile 可能在预检查和创建进程之间被占用。此时 Chrome 会
+                    # 将 URL 转发给现有所有者后退出；不要再次启动，否则每次
+                    # 重试都会在所有者窗口中增加空白标签页。
+                    if profile_is_locked(profile_dir):
+                        await self.sleep(0.25)
+                    if profile_is_locked(profile_dir):
+                        raise CdpProfileConflictError(
+                            f"Chrome profile is already in use: {profile_dir}")
                     if attempt == 2:
                         raise CdpLaunchError(
                             "系统 Chrome 连续未能绑定随机 CDP 端口")
@@ -466,7 +600,19 @@ class XhsCdpBackend:
         with suppress(Exception):
             await session.browser.close()
         if session.owned.process is not None:
-            await self._stop_process(session.owned.process)
+            # ``Browser.close`` acknowledges before the native Windows process
+            # has necessarily flushed Preferences/Current Session.  Killing it
+            # immediately in that small gap marks the profile as crashed; the
+            # next monitor pass then restores every old /chat tab and displays
+            # the recovery prompt.  Give the graceful CDP shutdown a short
+            # chance to finish before falling back to terminate/kill.
+            process = session.owned.process
+            if process.poll() is None:
+                try:
+                    await asyncio.to_thread(process.wait, 3)
+                except Exception:
+                    pass
+            await self._stop_process(process)
         elif session.owned.recovered:
             info = await asyncio.to_thread(
                 self.process_inspector.inspect, session.owned.pid)
@@ -547,10 +693,9 @@ class XhsCdpBackend:
                     marker_path.unlink()
             return None
 
-        # An authenticated SOCKS relay lives only in the old CreatorHub
+        # An authenticated HTTP/SOCKS relay lives only in the old CreatorHub
         # process. Reusing that Chrome would retain a dead loopback proxy.
-        if proxy_plan is not None and (
-                proxy_plan.scheme == "socks5" and proxy_plan.authenticated):
+        if proxy_plan is not None and proxy_plan.authenticated:
             assert marker is not None and info is not None and port is not None
             await self._terminate_owned_for_restart(
                 marker_path, active_path, int(marker["pid"]), port)
@@ -668,8 +813,9 @@ class XhsCdpBackend:
             proxy_args = [command]
         if proxy_plan is None:
             return not proxy_args
-        if proxy_plan.scheme == "socks5" and proxy_plan.authenticated:
-            return bool(proxy_args and "socks5://127.0.0.1:" in command)
+        if proxy_plan.authenticated:
+            prefix = "socks5://127.0.0.1:" if proxy_plan.scheme == "socks5" else "http://127.0.0.1:"
+            return bool(proxy_args and prefix in command)
         return f"--proxy-server={proxy_plan.chrome_server()}" in command
 
     async def _terminate_owned_for_restart(
@@ -768,6 +914,22 @@ class XhsCdpBackend:
             process.kill()
         with suppress(Exception):
             await asyncio.to_thread(process.wait, 2)
+
+    def _launch_with_identity_env(self, args: list[str], identity: Identity):
+        if self.process_factory is not self._spawn_process:
+            return self.process_factory(args)
+        env = dict(os.environ)
+        tz = str(getattr(identity, "timezone_id", "") or "").strip()
+        if tz:
+            env["TZ"] = tz
+        return subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=(os.name != "nt"),
+            env=env,
+        )
 
     def _spawn_process(self, args: list[str]):
         return subprocess.Popen(

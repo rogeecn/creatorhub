@@ -165,7 +165,7 @@ def _label(item: Any, *, fallback: str = "") -> str:
 
 def _target_map(items: Iterable[Any]) -> dict[Any, str]:
     return {
-        _value(item, "id"): _label(item)
+        _value(item, "id"): f"{_label(item)} · 任务 #{_value(item, 'id')}"
         for item in items
         if _value(item, "id") is not None
     }
@@ -173,10 +173,17 @@ def _target_map(items: Iterable[Any]) -> dict[Any, str]:
 
 def _watch_map(items: Iterable[Any]) -> dict[Any, str]:
     return {
-        _value(item, "id"): _label(item)
+        _value(item, "id"): f"{_label(item)} · 任务 #{_value(item, 'id')}"
         for item in items
         if _value(item, "id") is not None
     }
+
+
+def _watch_record_label(row: Any, names: dict[Any, str]) -> str:
+    wid = _value(row, "watch_id", None)
+    if wid in names:
+        return names[wid]
+    return f"已删除任务 #{wid}" if wid and int(wid) > 0 else "未关联监控"
 
 
 def _safe_sheet_title(value: str) -> str:
@@ -506,7 +513,7 @@ _CONTENT_HEADERS = (
 )
 _COMMENT_HEADERS = (
     "ID", "评论监控", "平台", "作品ID", "评论ID", "评论内容", "用户昵称",
-    "用户sec_uid", "点赞数", "评论时间", "采集时间", "类型", "上级评论ID",
+    "用户sec_uid", "地区", "点赞数", "评论时间", "采集时间", "类型", "上级评论ID",
 )
 _DANMAKU_HEADERS = (
     "ID", "弹幕监控", "平台", "作品ID", "弹幕ID", "弹幕内容", "用户ID",
@@ -555,13 +562,14 @@ def _content_row(row: Any, target_names: dict[Any, str]) -> tuple[Any, ...]:
 def _comment_row(row: Any, watch_names: dict[Any, str]) -> tuple[Any, ...]:
     return (
         _value(row, "id"),
-        watch_names.get(_value(row, "watch_id"), f"监控#{_value(row, 'watch_id')}"),
+        _watch_record_label(row, watch_names),
         _text(_value(row, "platform")),
         _text(_value(row, "aweme_id")),
         _text(_value(row, "comment_id")),
         _text(_value(row, "text")),
         _text(_value(row, "user_nickname")),
         _text(_value(row, "user_sec_uid")),
+        _text(_value(row, "ip_label")),
         _value(row, "like_count", 0),
         _timestamp(_value(row, "create_time")),
         _excel_datetime(_value(row, "created_at")),
@@ -573,7 +581,7 @@ def _comment_row(row: Any, watch_names: dict[Any, str]) -> tuple[Any, ...]:
 def _danmaku_row(row: Any, watch_names: dict[Any, str]) -> tuple[Any, ...]:
     return (
         _value(row, "id"),
-        watch_names.get(_value(row, "watch_id"), f"监控#{_value(row, 'watch_id')}"),
+        _watch_record_label(row, watch_names),
         _text(_value(row, "platform")),
         _text(_value(row, "aweme_id")),
         _text(_value(row, "danmaku_id")),
@@ -725,10 +733,10 @@ def build_comments_report(
         headers=_COMMENT_HEADERS,
         rows=(_comment_row(row, watch_names) for row in comments),
         filters=filters,
-        widths=(10, 28, 12, 24, 24, 56, 22, 38, 12, 20, 20, 14, 24),
-        date_columns={10, 11},
-        number_columns={1, 9},
-        number_formats={1: "0", 9: "#,##0"},
+        widths=(10, 28, 12, 24, 24, 56, 22, 38, 16, 12, 20, 20, 14, 24),
+        date_columns={11, 12},
+        number_columns={1, 10},
+        number_formats={1: "0", 10: "#,##0"},
         tab_color="14B8A6",
         freeze_panes="F2",
         row_height=36,
@@ -861,33 +869,107 @@ def build_share_history_report(
     )
 
 
+def _collection_lead_rows(comments: Sequence[Any], content_by_id: Mapping[Any, Any]):
+    """Aggregate stable users across works without emitting empty sec_uids."""
+    leads = {}
+    for row in comments:
+        uid_raw = _value(row, "user_sec_uid")
+        uid = str(uid_raw or "").strip()
+        if not uid:
+            continue
+        content = content_by_id.get(_value(row, "content_id"))
+        entry = leads.setdefault(uid, {
+            "nickname": "", "region": "", "comments": 0,
+            "content_ids": set(), "likes": 0, "latest_key": (-1, -1),
+            "latest_time": 0, "sample": "", "keywords": [],
+        })
+        entry["comments"] += 1
+        content_id = _value(row, "content_id")
+        if content_id is not None:
+            entry["content_ids"].add(content_id)
+        try:
+            entry["likes"] += int(_value(row, "like_count", 0) or 0)
+        except (TypeError, ValueError):
+            pass
+        keyword = str(_value(content, "keyword") or "").strip()
+        if keyword and keyword not in entry["keywords"]:
+            entry["keywords"].append(keyword)
+        try:
+            timestamp = int(_value(row, "create_time", 0) or 0)
+        except (TypeError, ValueError):
+            timestamp = 0
+        try:
+            row_id = int(_value(row, "id", 0) or 0)
+        except (TypeError, ValueError):
+            row_id = 0
+        latest_key = (timestamp, row_id)
+        if latest_key >= entry["latest_key"]:
+            entry["latest_key"] = latest_key
+            entry["latest_time"] = timestamp
+            entry["nickname"] = _value(row, "user_nickname") or ""
+            entry["region"] = _value(row, "ip_label") or ""
+            entry["sample"] = _value(row, "text") or ""
+    return [
+        (
+            _text(uid), _text(entry["nickname"]), _text(entry["region"]),
+            entry["comments"], len(entry["content_ids"]), entry["likes"],
+            _timestamp(entry["latest_time"]),
+            _text("、".join(entry["keywords"])), _text(entry["sample"]),
+        )
+        for uid, entry in sorted(
+            leads.items(),
+            key=lambda item: (-item[1]["comments"], item[0]),
+        )
+    ]
+
+
 def build_keyword_collection_report(job: Any, contents: Sequence[Any],
                                     comments: Sequence[Any],
-                                    generated_at: datetime | None = None) -> bytes:
-    """Build one workbook containing the keyword job, content and comments."""
+                                    generated_at: datetime | None = None,
+                                    *, filters: Sequence[tuple[str, Any]] = (),
+                                    lead_comments: Sequence[Any] | None = None) -> bytes:
+    """Build one workbook containing a collection job, content and comments."""
     generated_at = generated_at or datetime.now()
     workbook = Workbook()
     _configure_workbook(workbook)
     workbook.properties.creator = "CreatorHub"
-    workbook.properties.title = "CreatorHub 关键词采集报告"
+    source_type = _text(_value(job, "source_type", "keyword")) or "keyword"
+    source_name = _text(_value(job, "source_name"))
+    source_ref = _text(_value(job, "source_ref"))
     keyword_value = _value(job, "keywords", "[]")
     try:
         keyword_text = ", ".join(json.loads(keyword_value or "[]"))
     except (TypeError, ValueError, json.JSONDecodeError):
         keyword_text = _text(keyword_value)
+    if source_type == "keyword":
+        report_title = "CreatorHub 关键词采集报告"
+        source_label = "关键词"
+        source_text = keyword_text
+    else:
+        report_title = "CreatorHub 内容采集报告"
+        source_label = "采集来源"
+        source_text = source_name or source_ref or source_type
+    workbook.properties.title = report_title
+    lead_comments = comments if lead_comments is None else lead_comments
     _write_module_summary(
         workbook,
-        report_title="CreatorHub 关键词采集报告",
-        module_name="关键词采集",
+        report_title=report_title,
+        module_name="内容采集",
         detail_sheet="作品",
         record_count=len(contents),
         filters=(
             ("任务 ID", _value(job, "id")),
             ("平台", _value(job, "platform")),
-            ("关键词", keyword_text),
+            (source_label, source_text),
             ("任务状态", _value(job, "status")),
             ("作品数", len(contents)),
             ("评论数", len(comments)),
+            ("用户线索数", len({
+                str(_value(row, "user_sec_uid") or "").strip()
+                for row in lead_comments
+                if str(_value(row, "user_sec_uid") or "").strip()
+            })),
+            *filters,
         ),
         generated_at=generated_at,
     )
@@ -896,8 +978,31 @@ def build_keyword_collection_report(job: Any, contents: Sequence[Any],
     for row in contents:
         platform = _text(_value(row, "platform"))
         aweme_id = _text(_value(row, "aweme_id"))
-        url = (f"https://www.xiaohongshu.com/explore/{aweme_id}"
-               if platform == "xhs" else f"https://www.douyin.com/video/{aweme_id}")
+        explicit_url = _text(_value(row, "source_url")).strip()
+        if explicit_url.startswith(("http://", "https://")):
+            url = explicit_url
+        elif platform == "xhs":
+            url = f"https://www.xiaohongshu.com/explore/{aweme_id}"
+        elif platform == "rednote":
+            url = f"https://www.rednote.com/zh/discovery/item/{aweme_id}"
+        elif platform == "kuaishou":
+            url = f"https://www.kuaishou.com/short-video/{aweme_id}"
+        elif platform == "bilibili":
+            url = (
+                f"https://www.bilibili.com/video/{aweme_id}"
+                if aweme_id.upper().startswith("BV1")
+                else f"https://www.bilibili.com/opus/{aweme_id}"
+            )
+        elif platform == "instagram":
+            url = f"https://www.instagram.com/p/{aweme_id}/"
+        elif platform == "twitter":
+            url = f"https://x.com/i/web/status/{aweme_id}"
+        elif platform == "facebook":
+            url = f"https://www.facebook.com/permalink.php?story_fbid={aweme_id}"
+        elif platform == "youtube":
+            url = f"https://www.youtube.com/watch?v={aweme_id}"
+        else:
+            url = f"https://www.douyin.com/video/{aweme_id}"
         content_rows.append((
             _value(row, "id"), _text(_value(row, "keyword")), platform,
             aweme_id, _text(_value(row, "desc")),
@@ -907,15 +1012,15 @@ def build_keyword_collection_report(job: Any, contents: Sequence[Any],
             _value(row, "collected_comment_count", 0),
             _text(_value(row, "download_status")),
             _local_path_text(_value(row, "local_path")), url,
-            _text(_value(row, "error")),
+            _text(_value(row, "error")), _text(_value(row, "author_id")),
         ))
     _write_table(
         workbook, "作品",
-        ("ID", "关键词", "平台", "作品ID", "描述", "作者", "媒体类型",
+        ("ID", "来源", "平台", "作品ID", "描述", "作者", "媒体类型",
          "发布时间", "点赞数", "平台评论数", "已采评论数", "下载状态",
-         "本地文件", "作品链接", "错误"),
+         "本地文件", "作品链接", "错误", "作者ID"),
         content_rows,
-        widths=(10, 20, 12, 24, 54, 22, 12, 20, 12, 14, 14, 14, 42, 42, 38),
+        widths=(10, 20, 12, 24, 54, 22, 12, 20, 12, 14, 14, 14, 42, 42, 38, 34),
         date_columns={8}, number_columns={1, 9, 10, 11},
         link_columns={13, 14}, tab_color="E11D48", freeze_panes="E2",
         row_height=36,
@@ -927,19 +1032,31 @@ def build_keyword_collection_report(job: Any, contents: Sequence[Any],
             _value(row, "id"), _text(_value(content, "keyword")),
             _text(_value(row, "platform")), _text(_value(row, "aweme_id")),
             _text(_value(row, "comment_id")), _text(_value(row, "text")),
-            _text(_value(row, "user_nickname")), _value(row, "like_count", 0),
+            _text(_value(row, "user_nickname")),
+            _text(_value(row, "user_sec_uid")), _text(_value(row, "ip_label")),
+            _value(row, "like_count", 0),
             _timestamp(_value(row, "create_time")),
             "回复" if _value(row, "reply_to") else "一级评论",
             _text(_value(row, "reply_to")),
         ))
     _write_table(
         workbook, "评论",
-        ("ID", "关键词", "平台", "作品ID", "评论ID", "评论内容", "用户昵称",
-         "点赞数", "评论时间", "类型", "上级评论ID"),
+        ("ID", "来源", "平台", "作品ID", "评论ID", "评论内容", "用户昵称",
+         "用户sec_uid", "地区", "点赞数", "评论时间", "类型", "上级评论ID"),
         comment_rows,
-        widths=(10, 20, 12, 24, 24, 58, 22, 12, 20, 14, 24),
-        date_columns={9}, number_columns={1, 8}, tab_color="14B8A6",
+        widths=(10, 20, 12, 24, 24, 58, 22, 38, 16, 12, 20, 14, 24),
+        date_columns={11}, number_columns={1, 10}, tab_color="14B8A6",
         freeze_panes="F2", row_height=36,
+    )
+    _write_table(
+        workbook, "用户线索",
+        ("用户sec_uid", "用户昵称", "地区", "评论数", "涉及作品数",
+         "总获赞", "最近评论时间", "来源关键词", "示例评论"),
+        _collection_lead_rows(lead_comments, content_by_id),
+        widths=(38, 22, 16, 12, 14, 12, 20, 26, 58),
+        date_columns={7}, number_columns={4, 5, 6},
+        number_formats={4: "#,##0", 5: "#,##0", 6: "#,##0"},
+        tab_color="F59E0B", freeze_panes="D2", row_height=36,
     )
     output = BytesIO()
     workbook.save(output)
@@ -1214,17 +1331,18 @@ def build_monitor_report(
     _write_table(
         workbook,
         "评论数据",
-        ("ID", "评论监控", "平台", "作品ID", "评论ID", "评论内容", "用户昵称", "用户sec_uid", "点赞数", "评论时间", "采集时间", "类型", "上级评论ID"),
+        ("ID", "评论监控", "平台", "作品ID", "评论ID", "评论内容", "用户昵称", "用户sec_uid", "地区", "点赞数", "评论时间", "采集时间", "类型", "上级评论ID"),
         (
             (
                 _value(row, "id"),
-                watch_names.get(_value(row, "watch_id"), f"监控#{_value(row, 'watch_id')}"),
+                _watch_record_label(row, watch_names),
                 _text(_value(row, "platform")),
                 _text(_value(row, "aweme_id")),
                 _text(_value(row, "comment_id")),
                 _text(_value(row, "text")),
                 _text(_value(row, "user_nickname")),
                 _text(_value(row, "user_sec_uid")),
+                _text(_value(row, "ip_label")),
                 _value(row, "like_count", 0),
                 _timestamp(_value(row, "create_time")),
                 _excel_datetime(_value(row, "created_at")),
@@ -1233,10 +1351,10 @@ def build_monitor_report(
             )
             for row in comments
         ),
-        widths=(10, 28, 12, 24, 24, 56, 22, 38, 12, 20, 20, 14, 24),
-        date_columns={10, 11},
-        number_columns={1, 9},
-        number_formats={1: "0", 9: "#,##0"},
+        widths=(10, 28, 12, 24, 24, 56, 22, 38, 16, 12, 20, 20, 14, 24),
+        date_columns={11, 12},
+        number_columns={1, 10},
+        number_formats={1: "0", 10: "#,##0"},
         tab_color="14B8A6",
         freeze_panes="F2",
         row_height=36,
@@ -1249,7 +1367,7 @@ def build_monitor_report(
         (
             (
                 _value(row, "id"),
-                danmaku_watch_names.get(_value(row, "watch_id"), f"监控#{_value(row, 'watch_id')}"),
+                _watch_record_label(row, danmaku_watch_names),
                 _text(_value(row, "platform")),
                 _text(_value(row, "aweme_id")),
                 _text(_value(row, "danmaku_id")),

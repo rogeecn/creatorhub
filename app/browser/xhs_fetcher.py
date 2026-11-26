@@ -6,10 +6,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
+
+_log = logging.getLogger("creatorhub.browser.xhs")
 import urllib.parse
 from typing import Dict, List, Optional, Set, Tuple
 
+from .human_interaction import (
+    DEFAULT_HUMAN_ENGINE,
+    human_click_first,
+    human_fill_first,
+    human_scroll,
+    human_wait,
+)
 from .identity import Identity
 from .manager import BrowserManager
 
@@ -22,6 +32,9 @@ FEED_API = "/api/sns/web/v1/feed"
 COMMENT_API = "/api/sns/web/v2/comment/page"
 # 小红书网页端「当前登录用户」接口(旧的 v1/user/selfinfo 已不再用)
 USER_ME_API = "/api/sns/web/v2/user/me"
+FAVORITE_BOARDS_API = "/api/sns/web/v1/board/user"
+FAVORITE_BOARD_NOTES_API = "/api/sns/web/v1/board/note"
+FAVORITE_ALL_API = "/api/sns/web/v2/note/collect/page"
 
 _BASE = "https://www.xiaohongshu.com"
 
@@ -29,6 +42,35 @@ _BASE = "https://www.xiaohongshu.com"
 def _is_search_notes_response(url: str) -> bool:
     return any(path in str(url or "") for path in (
         SEARCH_API, SEARCH_API_LEGACY))
+
+
+def _xhs_search_value(item: dict, field: str) -> int:
+    card = item.get("note_card") or item
+    if field == "time":
+        value = card.get("time") or card.get("create_time") or card.get("createTime") or 0
+        try:
+            timestamp = int(value)
+        except (TypeError, ValueError):
+            timestamp = 0
+        if timestamp > 10_000_000_000:
+            timestamp //= 1000
+        if not timestamp:
+            note_id = str(card.get("note_id") or item.get("id") or "")
+            try:
+                timestamp = int(note_id[:8], 16) if len(note_id) >= 8 else 0
+            except ValueError:
+                timestamp = 0
+        return timestamp
+    interact = card.get("interact_info") or {}
+    value = str(interact.get("liked_count") or interact.get("likedCount") or "0")
+    try:
+        if "万" in value:
+            return int(float(value.replace("万", "")) * 10_000)
+        if "亿" in value:
+            return int(float(value.replace("亿", "")) * 100_000_000)
+        return int(float(value.replace("+", "")))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _profile_url(user_id: str, xsec_token: str = "", xsec_source: str = "") -> str:
@@ -91,11 +133,41 @@ _SSR_NOTE_DETAIL_JS = """(noteId) => {
         break;
       }
     }
-    let map = st && st.note && st.note.noteDetailMap;
-    if (map && map._rawValue !== undefined) map = map._rawValue;
-    let entry = map && map[noteId];
-    if (entry && entry._rawValue !== undefined) entry = entry._rawValue;
-    const note = entry && (entry.note || entry.noteCard || entry);
+    const unwrap = value => {
+      let current = value;
+      for (let i = 0; i < 4 && current && typeof current === 'object'; i++) {
+        if (current._rawValue !== undefined) current = current._rawValue;
+        else if (current.value !== undefined && Object.keys(current).length <= 3) current = current.value;
+        else break;
+      }
+      return current;
+    };
+    const asNote = value => {
+      const item = unwrap(value);
+      if (!item || typeof item !== 'object') return null;
+      return unwrap(item.note || item.noteCard || item.note_card || item);
+    };
+    const matches = value => {
+      const note = asNote(value);
+      const id = note && String(note.noteId || note.note_id || note.id || '');
+      return id === String(noteId) ? note : null;
+    };
+    const noteState = unwrap(st && st.note) || {};
+    const map = unwrap(noteState.noteDetailMap || noteState.note_detail_map) || {};
+    let note = matches(map[noteId]);
+    if (!note) {
+      for (const value of Object.values(map)) {
+        note = matches(value);
+        if (note) break;
+      }
+    }
+    if (!note) {
+      for (const key of ['noteDetail', 'note_detail', 'currentNote', 'current_note',
+                         'noteInfo', 'note_info', 'noteData', 'note_data']) {
+        note = matches(noteState[key]);
+        if (note) break;
+      }
+    }
     return JSON.stringify(note && typeof note === 'object' ? note : {});
 }"""
 
@@ -201,7 +273,8 @@ class _ResponseInbox:
 
 
 async def _scroll_collection(mgr: BrowserManager, page, collection: dict,
-                             max_steps: int, stop_ids: Set[str] | None = None) -> None:
+                             max_steps: int, stop_ids: Set[str] | None = None,
+                             stagnant_limit: int = 2) -> None:
     stagnant = 0
     for _ in range(max(0, int(max_steps))):
         if stop_ids and stop_ids & set(collection):
@@ -210,7 +283,7 @@ async def _scroll_collection(mgr: BrowserManager, page, collection: dict,
         await mgr.xhs_interaction.scroll_step(page)
         if len(collection) == before:
             stagnant += 1
-            if stagnant >= 2:
+            if stagnant >= max(1, int(stagnant_limit or 1)):
                 return
         else:
             stagnant = 0
@@ -346,10 +419,9 @@ async def fetch_xhs_notes(mgr: BrowserManager, identity: Identity, user_id: str,
                         if nid and nid not in collected:
                             collected[nid] = it
                             added += 1
-                    print(
-                        f"[xhs_notes] ssr_notes={len(ssr_items)} merged={added}")
+                    _log.debug("小红书 SSR 兜底合并笔记: ssr=%d merged=%d", len(ssr_items), added)
                 except Exception as e:
-                    print(f"[xhs_notes] ssr_fallback failed: {e!r}")
+                    _log.debug("小红书 SSR 兜底失败: %r", e)
             # otherinfo 也可能不再发 XHR，作者资料和首屏笔记一样从 SSR 读取。
             if author is None:
                 try:
@@ -367,8 +439,8 @@ async def fetch_xhs_notes(mgr: BrowserManager, identity: Identity, user_id: str,
             error = page_failure or "未拦截到笔记（创作者可能暂无公开笔记，或页面接口已调整）"
         if not collected:
             saw = any("user_posted" in a for a in api_seen)
-            print(f"[xhs_notes] user_id={user_id}; saw_posted_api={saw}; "
-                  f"final_url={final_url}; api_seen({len(api_seen)})={api_seen[:30]}")
+            _log.warning("小红书主页未拦截到笔记: saw_posted_api=%s final_url=%s", saw, final_url)
+            _log.debug("小红书主页 api_seen(%d)=%s", len(api_seen), api_seen[:30])
     except Exception as e:
         error = f"打开创作者主页失败: {e!r}"
 
@@ -380,6 +452,9 @@ async def fetch_xhs_search(mgr: BrowserManager, identity: Identity, keyword: str
                            known_ids: Set[str], max_scrolls: int = 6, settle_ms: int = 1800,
                            block_media: bool = True,
                            keep_context: bool = False,
+                           stagnant_limit: int = 2,
+                           search_sort: str = "general",
+                           content_type: str = "all",
                            ) -> Tuple[List[dict], str]:
     """打开搜索结果页并下滑,拦截 search/notes 收集笔记。返回 (笔记原始项列表, error)。"""
     collected: Dict[str, dict] = {}
@@ -414,39 +489,59 @@ async def fetch_xhs_search(mgr: BrowserManager, identity: Identity, keyword: str
                 lambda r: (_is_search_notes_response(r.url)
                            and r.status == 200))
 
-            # 首选正常搜索入口和逐字输入。
-            await page.goto(
-                f"{_BASE}/explore",
-                wait_until="domcontentloaded", timeout=30000)
-            for sel in (
-                    '#search-input', 'input[placeholder*="搜索"]',
-                    '.search-input input', 'input.search-input'):
-                try:
-                    box = page.locator(sel).first
-                    await box.wait_for(state="visible", timeout=2500)
-                    await mgr.xhs_interaction.type_short(box, keyword)
-                    typed = True
-                    break
-                except Exception:
-                    continue
-            # 搜索响应可能在 Enter/导航完成前就返回，因此用同步事件回调先放入
-            # 队列，再精确解析命中的响应。Python Patchright 没有
-            # page.wait_for_response，不能依赖该方法等待。
+            q = urllib.parse.urlencode({
+                "keyword": keyword,
+                "source": "web_explore_feed",
+                "type": "51",
+                **({"sort": {
+                    "latest": "time_descending",
+                    "most_liked": "popularity_descending",
+                }[search_sort]} if search_sort in {"latest", "most_liked"} else {}),
+                **({"note_type": {
+                    "video": "video",
+                    "images": "image",
+                }[content_type]} if content_type in {"video", "images"} else {}),
+            })
+            search_url = f"{_BASE}/search_result?{q}"
             response = None
-            if typed:
-                await box.press("Enter")
-                response = await responses.wait(4000, on_response)
-            if response is None:
+            filtered_search = (
+                search_sort in {"latest", "most_liked"}
+                or content_type in {"video", "images"}
+            )
+            if filtered_search:
+                # 搜索筛选属于结果页 URL 状态。直接打开筛选后的结果页，确保首屏
+                # 和后续滚动由相同的平台条件产生，而不是只对综合结果做本地排序。
+                await page.goto(
+                    search_url, wait_until="domcontentloaded", timeout=30000)
+                response = await responses.wait(12000, on_response)
+            else:
+                # 综合搜索首选正常入口和逐字输入。
+                await page.goto(
+                    f"{_BASE}/explore",
+                    wait_until="domcontentloaded", timeout=30000)
+                for sel in (
+                        '#search-input', 'input[placeholder*="搜索"]',
+                        '.search-input input', 'input.search-input'):
+                    try:
+                        box = page.locator(sel).first
+                        await box.wait_for(state="visible", timeout=2500)
+                        await mgr.xhs_interaction.type_short(box, keyword)
+                        typed = True
+                        break
+                    except Exception:
+                        continue
+                # 搜索响应可能在 Enter/导航完成前就返回，因此用同步事件回调先放入
+                # 队列，再精确解析命中的响应。Python Patchright 没有
+                # page.wait_for_response，不能依赖该方法等待。
+                if typed:
+                    await box.press("Enter")
+                    response = await responses.wait(4000, on_response)
+            if response is None and not filtered_search:
                 # 页面尚未完成 hydration 时 Enter 偶尔不生效；直接打开正常搜索
                 # 结果 URL。该页面仍由真实浏览器加载并自行发出带签名的 v2 请求。
                 direct_fallback = typed
-                q = urllib.parse.urlencode({
-                    "keyword": keyword,
-                    "source": "web_explore_feed",
-                    "type": "51",
-                })
                 await page.goto(
-                    f"{_BASE}/search_result?{q}",
+                    search_url,
                     wait_until="domcontentloaded", timeout=30000)
                 await responses.wait(12000, on_response)
             if not collected:
@@ -456,7 +551,8 @@ async def fetch_xhs_search(mgr: BrowserManager, identity: Identity, keyword: str
                     mgr, content_length=min(
                         1000, len(keyword) * 35 + len(collected) * 70))
                 await _scroll_collection(
-                    mgr, page, collected, max_scrolls)
+                    mgr, page, collected, max_scrolls,
+                    stagnant_limit=stagnant_limit)
             final_url = page.url
             if not collected:
                 page_failure = await _xhs_page_failure(page)
@@ -464,14 +560,140 @@ async def fetch_xhs_search(mgr: BrowserManager, identity: Identity, keyword: str
             error = page_failure or "未拦截到搜索结果（关键词可能无结果，或页面接口已调整）"
         if not collected:
             saw = any("search/notes" in a for a in api_seen)
-            print(f"[xhs_search] kw={keyword!r}; typed={typed}; direct_fallback={direct_fallback}; "
-                  f"saw_search_api={saw}; "
-                  f"final_url={final_url}; api_seen({len(api_seen)})={api_seen[:30]}")
+            _log.warning("小红书页面搜索无结果: saw_search_api=%s final_url=%s", saw, final_url)
+            _log.debug("小红书搜索 api_seen(%d)=%s", len(api_seen), api_seen[:30])
     except Exception as e:
         error = f"打开搜索页失败: {e!r}"
 
     new_items = [it for nid, it in collected.items() if nid not in known_ids]
+    if search_sort in {"latest", "most_liked"}:
+        field = "time" if search_sort == "latest" else "likes"
+        new_items.sort(key=lambda item: _xhs_search_value(item, field), reverse=True)
     return new_items, error
+
+
+def _favorite_notes(data: dict) -> list[dict]:
+    for key in ("notes", "items", "note_list", "noteList"):
+        values = data.get(key)
+        if isinstance(values, list):
+            return [value for value in values if isinstance(value, dict)]
+    return []
+
+
+async def fetch_xhs_favorite_boards(
+        mgr: BrowserManager, identity: Identity, user_id: str,
+        settle_ms: int = 2500) -> Tuple[List[dict], str]:
+    """Open the signed-in profile and capture the favorite-board response."""
+    boards: Dict[str, dict] = {}
+    error = ""
+
+    async def on_response(resp):
+        if FAVORITE_BOARDS_API not in resp.url:
+            return
+        try:
+            data = (await resp.json()).get("data") or {}
+        except Exception:
+            return
+        for value in data.get("boards") or []:
+            board_id = str(value.get("id") or value.get("board_id") or "")
+            if board_id:
+                boards[board_id] = value
+
+    try:
+        async with _visible_page_scope(mgr, identity, False) as page:
+            page.on("response", on_response)
+            responses = _ResponseInbox(
+                page, lambda r: FAVORITE_BOARDS_API in r.url and r.status == 200)
+            await page.goto(_profile_url(user_id), wait_until="domcontentloaded", timeout=30000)
+            for label in ("收藏", "收藏夹"):
+                try:
+                    control = page.get_by_text(label, exact=True).first
+                    if await control.is_visible(timeout=1200):
+                        await DEFAULT_HUMAN_ENGINE.click_locator(control, page=page, timeout=3000)
+                        break
+                except Exception:
+                    continue
+            await responses.wait(max(1500, min(10000, settle_ms)), on_response)
+            if not boards:
+                error = await _xhs_page_failure(page)
+    except Exception as exc:
+        error = f"打开收藏夹失败: {exc!r}"
+    if not boards and not error:
+        error = "未读取到收藏夹列表（账号可能没有自建收藏夹，或页面接口已调整）"
+    return list(boards.values()), error
+
+
+async def fetch_xhs_favorites(
+        mgr: BrowserManager, identity: Identity, user_id: str, *,
+        board_id: str = "", board_name: str = "", max_scrolls: int = 12,
+        stagnant_limit: int = 3) -> Tuple[List[dict], str]:
+    """Capture all favorites or one board from the user's real browser page."""
+    collected: Dict[str, dict] = {}
+    error = ""
+    endpoint = FAVORITE_BOARD_NOTES_API if board_id else FAVORITE_ALL_API
+
+    async def on_response(resp):
+        if endpoint not in resp.url:
+            return
+        try:
+            data = (await resp.json()).get("data") or {}
+        except Exception:
+            return
+        for value in _favorite_notes(data):
+            note_id = str(value.get("note_id") or value.get("id")
+                          or (value.get("note_card") or {}).get("note_id") or "")
+            if note_id:
+                value.setdefault("xsec_source", "pc_user")
+                collected[note_id] = value
+
+    try:
+        async with _visible_page_scope(mgr, identity, False) as page:
+            page.on("response", on_response)
+            responses = _ResponseInbox(
+                page, lambda r: endpoint in r.url and r.status == 200)
+            await page.goto(_profile_url(user_id), wait_until="domcontentloaded", timeout=30000)
+            for label in ("收藏", "收藏夹"):
+                try:
+                    control = page.get_by_text(label, exact=True).first
+                    if await control.is_visible(timeout=1200):
+                        await DEFAULT_HUMAN_ENGINE.click_locator(control, page=page, timeout=3000)
+                        break
+                except Exception:
+                    continue
+            if board_id:
+                # The web UI signs board/note only when a board is opened. Prefer
+                # the displayed name; data-id selectors cover compact board cards.
+                opened = False
+                if board_name:
+                    try:
+                        board = page.get_by_text(board_name, exact=True).first
+                        if await board.is_visible(timeout=2500):
+                            await DEFAULT_HUMAN_ENGINE.click_locator(board, page=page, timeout=3000)
+                            opened = True
+                    except Exception:
+                        pass
+                if not opened:
+                    for selector in (f'[data-board-id="{board_id}"]',
+                                     f'[href*="{board_id}"]'):
+                        try:
+                            board = page.locator(selector).first
+                            if await board.is_visible(timeout=1200):
+                                await DEFAULT_HUMAN_ENGINE.click_locator(board, page=page, timeout=3000)
+                                break
+                        except Exception:
+                            continue
+            await responses.wait(10000, on_response)
+            if not collected:
+                error = await _xhs_page_failure(page)
+            if not error:
+                await _scroll_collection(
+                    mgr, page, collected, max_scrolls,
+                    stagnant_limit=stagnant_limit)
+    except Exception as exc:
+        error = f"读取收藏笔记失败: {exc!r}"
+    if not collected and not error:
+        error = "未读取到收藏笔记（收藏夹可能为空，或页面接口已调整）"
+    return list(collected.values()), error
 
 
 async def fetch_xhs_note_detail(mgr: BrowserManager, identity: Identity, note_id: str,
@@ -526,7 +748,7 @@ async def fetch_xhs_note_detail(mgr: BrowserManager, identity: Identity, note_id
                 page_failure = page_failure or await _xhs_page_failure(page)
         if not result:
             error = (page_failure
-                     or "未拦截到笔记详情(xsec_token 可能已过期或笔记不可见)")
+                     or "页面已打开，但未读取到笔记详情媒体（页面结构可能已调整，或访问参数已过期）")
     except Exception as e:
         error = f"打开笔记详情失败: {e!r}"
     return (result or None), error
@@ -675,9 +897,7 @@ async def fetch_creator_published(mgr: BrowserManager, identity: Identity,
                     break
             final_url = page.url
         if not collected:
-            print(
-                f"[xhs_creator_published] collected=0 "
-                f"final_url={final_url} api_seen={api_seen[:8]}")
+            _log.debug("小红书创作者中心作品为空: final_url=%s api_seen=%s", final_url, api_seen[:8])
     except Exception as e:
         error = f"打开创作平台失败: {e!r}"
     return list(collected.values()), error
@@ -780,9 +1000,10 @@ async def fetch_xhs_self_profile(mgr: BrowserManager, identity: Identity,
         elif not error:
             error = ("no_user_me_xhr" if not user_me_seen
                      else "user/me 无有效用户字段")
-        print(f"[xhs_self_profile] 未拿到资料; err={error}; final_url={final_url}; login_btn={has_login_btn}; "
-              f"guest={me_data.get('guest')}; me={'有' if me_data else '无'}; "
-              f"other={'有' if other_data else '无'}; state_user={'有' if state_user else '无'}; "
-              f"api_seen({len(api_seen)})={api_seen[:25]}")
+        _log.warning(
+            "小红书本人资料未获取: err=%s final_url=%s login_btn=%s guest=%s",
+            error, final_url, has_login_btn, me_data.get("guest"),
+        )
+        _log.debug("小红书本人资料 api_seen(%d)=%s", len(api_seen), api_seen[:25])
         return ({} if logged_out else result), error
     return result, error

@@ -1,4 +1,4 @@
-"""从抖音作品 JSON 提取可下载媒体。对应逆向 engine.ContentChecker.processVideo 的解析部分。"""
+"""从作品原始 JSON 提取规范化媒体元数据与下载条目。"""
 from __future__ import annotations
 
 import hashlib
@@ -14,6 +14,9 @@ class MediaItem:
     kind: str          # "video" | "image"
     ext: str           # "mp4" | "jpeg" ...
     index: int = 0
+    decode_key: str = ""  # 视频号加密 CDN 的 uint64 十进制解码密钥(非空且非 "0" 时下载后离线解密)
+    audio_url: str = ""   # B站 DASH 音视频分离流时的独立音频轨地址(非空时下载后无损封装 MP4)
+    backup_urls: List[str] = field(default_factory=list)  # 同媒体的备用 CDN 直链(主链 502/503/504 时回退)
 
 
 @dataclass
@@ -30,7 +33,10 @@ class Aweme:
     comment_count: int = 0
     duration: int = 0           # 秒
     avatar: str = ""            # 作者头像
-    platform: str = "douyin"    # douyin | xhs(决定下载时的 Referer)
+    platform: str = "douyin"    # douyin | xhs | kuaishou | shipinhao | tiktok | bilibili | instagram(决定下载时的 Referer)
+    source_url: str = ""        # 平台作品规范链接（可用时持久化，避免后续猜链接）
+    author_unique_id: str = ""  # TikTok/视频号等平台构造规范作品链接所需的公开账号名
+    object_nonce_id: str = ""   # 视频号原生协议所需的 objectNonceId
 
 
 def _first_http(urls) -> Optional[str]:
@@ -139,6 +145,7 @@ def parse_comment(raw: dict) -> Optional[dict]:
         "user_nickname": user.get("nickname") or "",
         "user_sec_uid": str(_first_value(
             user, "sec_uid", "secUid", "sec_user_id", "secUserId", default="") or ""),
+        "ip_label": _comment_ip_label(raw, user),
         "like_count": int(raw.get("digg_count") or 0),
         "create_time": int(raw.get("create_time") or 0),
         "reply_to": str(raw.get("reply_id") or "") if raw.get("reply_id") not in (None, "0") else "",
@@ -151,6 +158,22 @@ def _first_value(d: dict, *keys, default=None):
         if value not in (None, ""):
             return value
     return default
+
+
+def _comment_ip_label(raw: dict, user: dict | None = None) -> str:
+    """Normalize region labels emitted by public, browser and creator payloads."""
+    sources = (raw, raw.get("extra") or {}, user or {})
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        value = _first_value(
+            source, "ip_label", "ipLabel", "ip_location", "ipLocation", "region",
+            default="")
+        if isinstance(value, dict):
+            value = _first_value(value, "name", "label", "text", "value", default="")
+        if value not in (None, ""):
+            return str(value).strip()
+    return ""
 
 
 def _number(value, default=0) -> float:
@@ -272,6 +295,7 @@ def parse_creator_comment(raw: dict) -> Optional[dict]:
         "user_nickname": _first(user, "nickname", "name", "user_name", default="") or "",
         "user_sec_uid": str(_first(
             user, "sec_uid", "secUid", "sec_user_id", "secUserId", default="") or ""),
+        "ip_label": _comment_ip_label(raw, user),
         "like_count": int(_first(raw, "digg_count", "like_count", "diggCount",
                                  default=0) or 0),
         "create_time": int(_first(raw, "create_time", "createTime", "comment_time",

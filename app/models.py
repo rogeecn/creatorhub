@@ -1,30 +1,95 @@
-"""数据模型 (SQLModel)。精简自逆向的 DouyinAccount / MonitorTarget / ContentRecord。"""
+"""SQLModel 持久化数据模型定义。"""
 from __future__ import annotations
 
 from datetime import datetime
 from typing import Optional
 
+from sqlalchemy import Index
 from sqlmodel import Field, SQLModel
+
+
+class AgentRun(SQLModel, table=True):
+    """Bounded assistant run; no model credentials or raw provider history."""
+    id: str = Field(primary_key=True)
+    request_hash: str
+    conversation_id: str = Field(default="", index=True)
+    conversation_title: str = ""
+    parent_run_id: Optional[str] = Field(default=None, index=True)
+    context_key: str = ""
+    channel_id: str = ""
+    channel_name: str = ""
+    task_type: str = ""
+    task_id: Optional[int] = None
+    platform: str = ""
+    account_id: Optional[int] = None
+    mode: str = "chat"
+    prompt: str = ""
+    provider: str = ""
+    model_name: str = ""
+    status: str = Field(default="queued", index=True)
+    answer: str = ""
+    partial_answer: str = ""
+    error: str = ""
+    evidence_json: str = "[]"
+    steps_json: str = "[]"
+    input_tokens: int = 0
+    output_tokens: int = 0
+    usage_json: str = "[]"
+    reasoning_json: str = "[]"
+    duration_ms: int = 0
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    finished_at: Optional[datetime] = None
+
+
+class AgentWorkflow(SQLModel, table=True):
+    """Immutable plan approved by content hash; each step has a durable receipt."""
+    id: str = Field(primary_key=True)
+    run_id: str = Field(index=True)
+    title: str = ""
+    plan_json: str = "{}"
+    plan_hash: str = ""
+    status: str = Field(default="draft", index=True)
+    results_json: str = "[]"
+    error: str = ""
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class TaskSubmission(SQLModel, table=True):
+    """A request receipt committed in the same transaction as its new task."""
+    digest: str = Field(primary_key=True)
+    scope: str
+    payload_hash: str
+    response_json: str = "{}"
+    resource_table: str = ""
+    resource_id: Optional[int] = None
+    resource_created_at: Optional[datetime] = None
+    created_at: datetime = Field(default_factory=datetime.utcnow)
 
 
 class DouyinAccount(SQLModel, table=True):
     """登录得到的平台账号(浏览器会话持有者)。表名沿用历史,实际承载多平台账号。"""
     id: Optional[int] = Field(default=None, primary_key=True)
-    platform: str = Field(default="douyin", index=True)  # douyin | xhs
+    platform: str = Field(default="douyin", index=True)  # douyin | xhs | kuaishou | shipinhao | tiktok
     nickname: str = ""
     sec_uid: str = ""              # 抖音 sec_uid / 小红书 user_id
     uid: str = ""                  # 抖音数字 uid(= IM device_id,用于 frontier-im WS 接收)
     douyin_id: str = ""            # 抖音号 / 小红书号(red_id)
     avatar: str = ""              # 头像
     follower_count: int = 0
+    following_count: int = 0        # 关注数
     aweme_count: int = 0
+    total_favorited: int = 0        # 主页累计获赞/获赞与收藏（平台口径）
+    gender: str = ""               # 平台返回的性别标记（M/F/男/女）
     cookie: str = ""               # 原始 Cookie 串(粘贴登录时填,仅展示/兜底)
     storage_state: str = ""        # Patchright storage_state JSON(浏览器登录态)
     creator_storage_state: str = ""  # 创作中心登录态(用于自有账号评论模式)
     status: str = "active"         # active | invalid
     # ── 设备/网络画像(防多账号关联风控:登录时生成一次,之后永久固定)──
     profile_dir: str = ""          # 独立持久化用户目录(Chromium user-data-dir)
-    proxy: str = ""               # 该账号专属代理 http://user:pass@host:port / socks5://...
+    proxy_id: Optional[int] = Field(default=None, index=True)  # 关联 ProxyPool.id(支持停用/改址同步)
+    proxy: str = ""               # 该账号绑定代理 http://user:pass@host:port / socks5://...（留空走本机直连）
+    require_proxy: bool = False   # 兼容保留列（默认不强制拦截无代理直连，仅作提醒参考）
     ua: str = ""                  # 该账号固定 User-Agent
     viewport_w: int = 1280
     viewport_h: int = 800
@@ -55,7 +120,7 @@ class DouyinAccount(SQLModel, table=True):
     fp_extra_args: str = ""               # validated additional Chromium args
     geo_lat: float = 0.0          # geolocation 伪造纬度(代理体检时按出口 IP 归属地写入;0=按种子派生兜底)
     geo_lon: float = 0.0          # geolocation 伪造经度
-    proxy_status: str = "unknown"  # unknown | ok | bad
+    proxy_status: str = "unknown"  # unknown | bound | ok | rotating | bad | auth_error | blocked
     # 由账号的真实浏览器 context 探测并持久化；后续写操作用它识别出口漂移。
     exit_ip: str = ""
     exit_country: str = ""
@@ -64,6 +129,9 @@ class DouyinAccount(SQLModel, table=True):
     exit_proxy_signature: str = ""
     exit_checked_at: Optional[datetime] = None
     last_active_at: Optional[datetime] = None  # 上次活跃(用于错峰调度)
+    last_keepalive_at: Optional[datetime] = None  # 最近一次保活/体检成功时间
+    last_cookie_refresh_at: Optional[datetime] = None  # 最近一次 Cookie/Token 续期或落库同步时间
+    keepalive_note: str = ""                       # 最近一次保活/续期结果说明
     write_paused_until: Optional[datetime] = None  # 平台风控后暂停自动写操作
     write_pause_reason: str = ""                    # 最近一次暂停原因
     identity_mode: str = "legacy"                  # legacy=保留存量画像 | native=浏览器原生画像
@@ -71,7 +139,41 @@ class DouyinAccount(SQLModel, table=True):
     browser_backend: str = "default"
     # fingerprint_chromium 下绑定的具体内核运行时；空=跟随默认内核。
     browser_runtime_id: str = ""
+    # ── 矩阵组织、职能角色与展示排序 ──
+    alias: str = ""                                     # 内部备注名(优先展示/搜索)
+    group_name: str = Field(default="", index=True)     # 跨平台矩阵组 / 业务分组名
+    tags: str = "[]"                                    # JSON 字符串数组,多维标签
+    account_role: str = Field(default="hybrid", index=True)  # publish | crawler | hybrid
+    pinned: bool = Field(default=False, index=True)     # 置顶标记
+    sort_order: int = 0                                 # 自定义排序权重
     created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class MatrixGroup(SQLModel, table=True):
+    """跨平台账号矩阵组 / IP 人设组配置。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str = Field(default="", index=True, unique=True)
+    color: str = "blue"             # blue | rose | emerald | amber | violet | cyan
+    description: str = ""           # 人设定位 / 运营备注
+    preferred_country: str = ""     # 期望代理国家/地区代码(可选)
+    sort_order: int = 0
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class AccountIdReservation(SQLModel, table=True):
+    """Permanent numeric identity watermark; contains no account credentials.
+
+    Kept independently of account deletion, including on existing databases
+    whose account table predates SQLite AUTOINCREMENT.
+    """
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Optional[int] = Field(default=None, primary_key=True)
+
+
+class MonitorIdReservation(SQLModel, table=True):
+    """Keep deleted task IDs from being assigned to unrelated new monitors."""
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Optional[int] = Field(default=None, primary_key=True)
 
 
 class MonitorTarget(SQLModel, table=True):
@@ -168,6 +270,12 @@ class AccountRiskState(SQLModel, table=True):
     last_write_at: Optional[datetime] = None
     last_heavy_read_at: Optional[datetime] = None
     last_recovery_at: Optional[datetime] = None
+    manual_review_required: bool = False
+    manual_review_reason: str = ""
+    retry_not_before: Optional[datetime] = None
+    operation_not_before: Optional[datetime] = None
+    session_operation_count: int = 0
+    session_rest_until: Optional[datetime] = None
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
 
@@ -194,7 +302,7 @@ class RiskAdminAudit(SQLModel, table=True):
 
 
 class NotificationChannel(SQLModel, table=True):
-    """通知渠道。对应逆向 model.NotificationChannel。"""
+    """外部消息通知渠道配置表。"""
     id: Optional[int] = Field(default=None, primary_key=True)
     name: str = ""
     type: str = "bark"             # bark | dingtalk | telegram
@@ -219,11 +327,25 @@ class ContentRecord(SQLModel, table=True):
     duration: int = 0                  # 时长(秒)
     media_json: str = ""               # 媒体直链快照(JSON),用于失败重试
     xsec_token: str = ""               # 小红书:重新拉详情(feed)所需令牌
+    xsec_source: str = ""              # 与令牌配套的来源；旧记录为空时按监控类型处理
     download_status: str = "pending"   # pending | downloading | done | failed
     retry_count: int = 0               # 已重试次数
+    next_retry_at: Optional[datetime] = None  # 指数退避下次允许重试时间(UTC)
     local_path: str = ""
     error: str = ""
     created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class CommentWatchIdReservation(SQLModel, table=True):
+    """Do not assign a deleted comment monitor's ID to a new task."""
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Optional[int] = Field(default=None, primary_key=True)
+
+
+class DanmakuWatchIdReservation(SQLModel, table=True):
+    """Danmaku and comment monitors have independent ID namespaces."""
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Optional[int] = Field(default=None, primary_key=True)
 
 
 class CommentWatch(SQLModel, table=True):
@@ -255,7 +377,7 @@ class CommentWatch(SQLModel, table=True):
 class PublishTask(SQLModel, table=True):
     """多平台发布任务(可定时、可来自跨平台作品转发)。"""
     id: Optional[int] = Field(default=None, primary_key=True)
-    platform: str = Field(default="xhs", index=True)   # xhs | douyin | kuaishou | shipinhao
+    platform: str = Field(default="xhs", index=True)   # xhs | douyin | kuaishou | shipinhao | tiktok
     account_id: Optional[int] = None                   # 用哪个已登录账号发布
     media_type: str = "images"                         # images | video
     title: str = ""                                    # 标题(各平台上限不同)
@@ -265,8 +387,17 @@ class PublishTask(SQLModel, table=True):
     media_json: str = ""                               # 本地文件路径列表(JSON)
     visibility: str = "public"                         # 抖音:public 公开 | friends 好友可见 | private 仅自己可见
     allow_save: bool = True                            # 抖音:是否允许他人保存(下载)
-    scheduled_at: Optional[datetime] = None            # 定时发布时间(空=尽快发)
-    status: str = "pending"        # pending | publishing | uncertain | done | failed | canceled
+    allow_comment: bool = True                         # TikTok:允许评论
+    allow_duet: bool = True                            # TikTok:允许 Duet
+    allow_stitch: bool = True                          # TikTok:允许 Stitch
+    bili_options_json: str = "{}"                      # B站投稿扩展参数(tid/copyright/source/recreate/声明/互动开关等)
+    ig_options_json: str = "{}"                        # Instagram发布扩展参数(post_kind=auto|reel|post|story, share_to_feed等)
+    tw_options_json: str = "{}"                        # Twitter发布扩展参数(reply_permission/first_comment/long_text等)
+    fb_options_json: str = "{}"                        # Facebook发布扩展参数(target_type=profile|page|group|story, page_id, group_url, privacy, first_comment等)
+    yt_options_json: str = "{}"                        # YouTube发布扩展参数(post_kind=video|shorts, channel_name, visibility, made_for_kids, tags, playlists, thumbnail_path, premiere, first_comment等)
+    scheduled_at: Optional[datetime] = None            # UTC；空=尽快发
+    scheduled_at_is_utc: bool = True  # 存量无时区预约需要人工确认，不自动猜时区
+    status: str = "pending"        # draft | pending | publishing | uncertain | done | failed | canceled
     result_url: str = ""           # 发布成功后的笔记链接(能取到则填)
     error: str = ""
     blocked_reason: str = ""
@@ -291,6 +422,7 @@ class CommentRecord(SQLModel, table=True):
     text: str = ""
     user_nickname: str = ""
     user_sec_uid: str = ""                    # 抖音评论用户 sec_uid
+    ip_label: str = ""                        # 平台返回的评论地区标签
     like_count: int = 0
     create_time: int = 0                       # 评论时间(unix 秒)
     reply_to: str = ""                         # 上级评论 cid(子评论时)
@@ -300,8 +432,11 @@ class CommentRecord(SQLModel, table=True):
 class KeywordCollectionJob(SQLModel, table=True):
     """一次性的关键词批量采集任务。与持续轮询的 MonitorTarget 分开建模。"""
     id: Optional[int] = Field(default=None, primary_key=True)
-    platform: str = Field(default="douyin", index=True)  # douyin | xhs
+    platform: str = Field(default="douyin", index=True)  # douyin | xhs | kuaishou | shipinhao
     account_id: int = Field(index=True)
+    source_type: str = Field(default="keyword", index=True)  # keyword | creator | favorite_all | favorite_board | account_works
+    source_ref: str = ""              # 收藏夹 id 等平台来源标识
+    source_name: str = ""             # 面向用户的来源名称
     keywords: str = "[]"                 # JSON 字符串数组
     max_contents_per_keyword: int = 20
     max_pages_per_keyword: int = 12       # 抖音搜索为滚动加载；页面上以“深度页”表达
@@ -319,6 +454,9 @@ class KeywordCollectionJob(SQLModel, table=True):
     status: str = Field(default="pending", index=True)  # pending | running | done | partial | failed | canceled
     current_keyword: str = ""
     current_step: str = "等待执行"
+    processed_keyword_count: int = 0
+    current_item_index: int = 0
+    current_item_total: int = 0
     content_count: int = 0
     comment_count: int = 0
     error_count: int = 0
@@ -340,10 +478,11 @@ class KeywordCollectionContent(SQLModel, table=True):
     job_id: int = Field(index=True)
     platform: str = Field(default="douyin", index=True)
     keyword: str = Field(default="", index=True)
-    aweme_id: str = Field(index=True)       # 抖音 aweme_id / 小红书 note_id
+    aweme_id: str = Field(index=True)       # 抖音 aweme_id / 小红书 note_id / 快手 photo_id / 视频号 object_id
     desc: str = ""
     author_name: str = ""
     author_id: str = ""
+    source_url: str = ""                      # 作品规范链接；TikTok 必须保存真实作者路径
     media_type: str = "video"
     create_time: int = 0
     cover_url: str = ""
@@ -352,6 +491,7 @@ class KeywordCollectionContent(SQLModel, table=True):
     collected_comment_count: int = 0        # 本任务实际入库数
     media_json: str = "[]"
     xsec_token: str = ""
+    xsec_source: str = ""               # 与搜索结果令牌配套的来源
     download_status: str = "skipped"       # skipped | pending | downloading | done | failed
     local_path: str = ""
     error: str = ""
@@ -368,10 +508,139 @@ class KeywordCollectionComment(SQLModel, table=True):
     comment_id: str = Field(index=True)
     text: str = ""
     user_nickname: str = ""
+    user_sec_uid: str = ""
+    ip_label: str = ""
     like_count: int = 0
     create_time: int = 0
     reply_to: str = ""
     created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+class AccountOperationLog(SQLModel, table=True):
+    """账号维度的统一任务/操作流水，仅记录状态，不保存凭据。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    platform: str = Field(default="douyin", index=True)
+    account_id: int = Field(index=True)
+    task_type: str = Field(default="collection", index=True)
+    task_id: str = Field(default="", index=True)
+    action: str = Field(default="", index=True)
+    target: str = ""
+    channel: str = ""
+    status: str = Field(default="info", index=True)
+    risk_signal: str = ""
+    detail: str = ""
+    duration_ms: int = 0
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+class GroupConversation(SQLModel, table=True):
+    """已纳入成员监控的群会话。"""
+    __table_args__ = (
+        Index("ux_group_conversation_scope", "platform", "account_id", "group_id", unique=True),
+    )
+    id: Optional[int] = Field(default=None, primary_key=True)
+    platform: str = Field(default="xhs", index=True)
+    account_id: int = Field(index=True)
+    group_id: str = Field(default="", index=True)
+    name: str = ""
+    member_count: int = 0
+    last_snapshot_at: Optional[datetime] = None
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+class GroupMember(SQLModel, table=True):
+    """群成员的当前态；离群后保留记录用于审计。"""
+    __table_args__ = (
+        Index("ux_group_member_scope", "platform", "account_id", "group_id", "member_id", unique=True),
+    )
+    id: Optional[int] = Field(default=None, primary_key=True)
+    platform: str = Field(default="xhs", index=True)
+    account_id: int = Field(index=True)
+    group_id: str = Field(default="", index=True)
+    member_id: str = Field(default="", index=True)
+    nickname: str = ""
+    avatar: str = ""
+    role: str = "member"
+    active: bool = Field(default=True, index=True)
+    raw_json: str = "{}"
+    first_seen_at: datetime = Field(default_factory=datetime.utcnow)
+    last_seen_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    left_at: Optional[datetime] = None
+
+
+class GroupSnapshot(SQLModel, table=True):
+    """一次群成员快照的汇总。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    platform: str = Field(default="xhs", index=True)
+    account_id: int = Field(index=True)
+    group_id: str = Field(default="", index=True)
+    member_count: int = 0
+    joined_count: int = 0
+    left_count: int = 0
+    changed_count: int = 0
+    payload_hash: str = ""
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+class GroupMemberEvent(SQLModel, table=True):
+    """两次群成员快照之间的加入、退出或资料变化。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    snapshot_id: int = Field(index=True)
+    platform: str = Field(default="xhs", index=True)
+    account_id: int = Field(index=True)
+    group_id: str = Field(default="", index=True)
+    member_id: str = Field(default="", index=True)
+    change_type: str = Field(default="changed", index=True)  # joined | left | changed
+    before_json: str = "{}"
+    after_json: str = "{}"
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+class LiveLead(SQLModel, table=True):
+    """直播间发现的线索及人工跟进状态。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    platform: str = Field(default="douyin", index=True)
+    account_id: int = Field(index=True)
+    room_id: str = Field(default="", index=True)
+    user_id: str = Field(default="", index=True)
+    nickname: str = ""
+    source_event: str = "comment"
+    content: str = ""
+    tags: str = "[]"
+    score: int = 0
+    status: str = Field(default="new", index=True)  # new | following | won | lost
+    assignee: str = ""
+    note: str = ""
+    occurred_at: Optional[datetime] = None
+    updated_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+class WebhookSubscription(SQLModel, table=True):
+    """事件中心订阅；secret 仅用于 HMAC 签名且不通过读取 API 返回。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str = ""
+    url: str = ""
+    secret: str = ""
+    event_types: str = "[]"
+    enabled: bool = Field(default=True, index=True)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class WebhookEvent(SQLModel, table=True):
+    """可重试的 Webhook outbox 事件。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    event_type: str = Field(default="", index=True)
+    aggregate_type: str = ""
+    aggregate_id: str = Field(default="", index=True)
+    payload_json: str = "{}"
+    status: str = Field(default="pending", index=True)  # pending | delivered | partial | failed
+    attempts: int = 0
+    delivered_count: int = 0
+    last_error: str = ""
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    delivered_at: Optional[datetime] = None
 
 
 class DanmakuWatch(SQLModel, table=True):
@@ -444,14 +713,29 @@ class CommentRule(SQLModel, table=True):
     sec_uid: str = ""                    # creator 模式:目标博主 user_id / sec_uid
     aweme_id: str = ""                   # work 模式:指定作品 / 笔记 note_id
     xsec_token: str = ""                 # 小红书:打开目标所需令牌(可选)
-    # ── 文案 ──
-    templates: str = ""                  # JSON 字符串数组,支持 {nick} 变量与 spintax {a|b|c}
-    use_ai: bool = False                 # 用大模型 API 生成文案(失败/未配置时回退模板库)
-    reply_filter: str = ""               # auto_reply:仅回复正文含此关键词的评论(空=全回)
-    skip_keywords: str = ""              # 命中任一(逗号分隔)则跳过该评论/作品
+    # ── 文案与 AI ──
+    templates: str = ""                  # JSON 字符串数组,支持 {nick}/{kw}/{author}/{work_title} 与 spintax {a|b|c}
+    use_ai: bool = False                 # 兼容旧字段:开启 AI 文案生成(与 compose_mode 同步)
+    compose_mode: str = ""               # template_only | ai_with_fallback | ai_only_draft | ai_only_skip (空=按 use_ai 推导)
+    ai_channel_id: str = ""              # 可选覆盖全局 AI 共享渠道 ID(空=跟随设置→AI文案默认)
+    ai_model: str = ""                   # 可选覆盖模型 ID(空=跟随渠道/全局默认)
+    ai_preset_id: str = ""               # 可选人设预设 ID(空=跟随全局默认)
+    ai_prompt: str = ""                  # 规则专属补充提示词
+    ai_max_chars: int = 0                # 规则专属回复字数上限(0=跟随预设/全局)
+    # ── 筛选与发现范围 ──
+    reply_filter: str = ""               # 兼容旧字段:单关键词过滤(会与 include_keywords 合并)
+    skip_keywords: str = ""              # 兼容旧字段:逗号分隔跳过词(会与 exclude_keywords 合并)
+    match_mode: str = "any"              # all(不限) | any(任一命中) | all_terms(全部命中) | regex(正则)
+    include_keywords: str = "[]"         # JSON 字符串数组:包含关键词
+    exclude_keywords: str = "[]"         # JSON 字符串数组:排除关键词
+    comment_scope: str = "all"           # auto_reply: all | top_only(仅一级评论) | reply_only(仅二级回复)
+    min_source_length: int = 0           # 忽略正文少于 N 字的评论/作品(0=不限)
+    max_source_age_hours: int = 0        # 仅处理最近 N 小时内的评论/作品(0=跟随 recent_days)
+    recent_works: int = 0                # 规则级覆盖:检查最近 N 条作品(0=跟随全局 comment_recent_works)
+    recent_days: int = 0                 # 规则级覆盖:仅看最近 N 天作品/评论(0=跟随全局 comment_recent_days)
     # ── 节流 / 风控闸 ──
-    daily_cap: int = 20                  # 该规则每日最多发多少条(每账号每日另有全局上限)
-    min_gap_seconds: int = 90            # 同规则两条任务最小间隔(实际叠加 jitter)
+    daily_cap: int = 20                  # 该规则每日最多生成/发送多少条(0=规则不单独限额,跟随账号风控上限)
+    min_gap_seconds: int = 90            # 同规则两条任务最小间隔(实际取与风控中心/全局间隔的最大值)
     max_per_run: int = 5                 # 单轮最多生成多少条任务(避免一次铺太多)
     interval_seconds: int = 1800         # 规则多久跑一轮(发现+生成任务)
     require_review: bool = False         # 草稿审核:生成的任务为 draft,人工通过后才发
@@ -468,11 +752,15 @@ class CommentTask(SQLModel, table=True):
     rule_id: Optional[int] = Field(default=None, index=True)   # 来源规则(手动=None)
     account_id: Optional[int] = None
     aweme_id: str = Field(default="", index=True)         # 目标作品 / 笔记 note_id
+    target_url: str = ""                                  # TikTok 等需要作者路径的平台规范链接
     xsec_token: str = ""                                  # 小红书:发评论所需令牌
     target_comment_id: str = ""                           # 非空=回复该条评论;空=作品下顶层评论
     target_nick: str = ""                                 # 被回复者昵称(供 {nick} 用)
     target_text: str = ""                                 # 目标评论原文(定位回复目标)
+    work_desc: str = ""                                   # 原作品标题/文案摘要(供 AI 上下文与审稿参考)
     content: str = ""                                     # 已渲染好的文案
+    content_source: str = ""                              # ai | template | ai_fallback | ai_empty_draft | manual
+    ai_error: str = ""                                    # AI 生成失败回退原因(不含密钥)
     scheduled_at: Optional[datetime] = None               # 计划发送时间(错峰)
     # draft=草稿待审;uncertain=已提交但未取得明确结果,不可自动重试
     status: str = "pending"        # draft | pending | doing | uncertain | done | failed | canceled
@@ -508,14 +796,14 @@ class AccountWork(SQLModel, table=True):
     xsec_token: str = ""               # 小红书:打开笔记/抓评论所需令牌(其余平台空)
     raw_json: str = ""                 # 原始项快照
     fetched_at: Optional[datetime] = None  # 上次同步时间
-    # ── 作品健康监控(B5)去重标记:同一异常只推一次 ──
+    # ── 作品健康监控去重标记:同一异常只推一次 ──
     zero_play_alerted: bool = False    # 已就「发布满 N 小时仍 0 播」推过预警
     status_alerted: str = ""           # 已就此状态(如「违规/已删除」)推过预警(存已告警的状态文案)
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 
 class AccountStatSnapshot(SQLModel, table=True):
-    """本账号每日数据快照(B4:粉丝/作品/互动趋势)。每账号每天一行,体检时写入。"""
+    """本账号每日数据快照(粉丝/作品/互动趋势)。每账号每天一行,体检时写入。"""
     id: Optional[int] = Field(default=None, primary_key=True)
     platform: str = Field(default="douyin", index=True)
     account_id: int = Field(index=True)
@@ -530,6 +818,13 @@ class AccountStatSnapshot(SQLModel, table=True):
 
 class FollowEdge(SQLModel, table=True):
     """关注关系一行一人。direction=following(我关注的) / fan(关注我的)。"""
+    __table_args__ = (
+        Index("ix_followedge_account_direction_id",
+              "account_id", "direction", "id"),
+        Index("ix_followedge_account_direction_uid",
+              "account_id", "direction", "uid"),
+    )
+
     id: Optional[int] = Field(default=None, primary_key=True)
     platform: str = Field(default="douyin", index=True)  # douyin | xhs | kuaishou
     account_id: int = Field(index=True)
@@ -671,3 +966,7 @@ class ShareDownloadRecord(SQLModel, table=True):
     metadata_json: str = "{}"
     error: str = ""
     created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+# 语义化多平台账号模型别名（底层物理表名保留 douyinaccount 以兼容存量 SQLite 数据库）
+PlatformAccount = DouyinAccount

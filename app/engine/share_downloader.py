@@ -21,13 +21,16 @@ import json
 import os
 import re
 import shutil
+import threading
 import unicodedata
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
+
+from app.progress_hub import run_in_media_pool
 
 
 class ShareLinkError(ValueError):
@@ -36,6 +39,13 @@ class ShareLinkError(ValueError):
 
 class ShareDownloadError(RuntimeError):
     """链接识别或媒体下载失败。"""
+
+
+class ShareDownloadFallback(ShareDownloadError):
+    """Native metadata was inconclusive; a generic extractor may still work.
+
+    Never use this for authentication/verification denials or media-write errors.
+    """
 
 
 @dataclass(frozen=True)
@@ -52,15 +62,16 @@ class ShareURL:
 _PLATFORM_DOMAINS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("douyin", ("douyin.com", "iesdouyin.com")),
     ("xhs", ("xiaohongshu.com", "xhslink.com")),
+    ("rednote", ("rednote.com",)),
     ("kuaishou", ("kuaishou.com", "kwai.com", "gifshow.com")),
     ("bilibili", ("bilibili.com", "b23.tv")),
     ("weibo", ("weibo.com", "weibo.cn")),
-    ("wechat", ("weixin.qq.com", "qq.com")),
+    ("wechat", ("weixin.qq.com", "qq.com", "yuanbao.tencent.com")),
     ("youtube", ("youtube.com", "youtu.be")),
     ("tiktok", ("tiktok.com",)),
-    ("instagram", ("instagram.com",)),
-    ("facebook", ("facebook.com", "fb.watch")),
-    ("twitter", ("twitter.com", "x.com")),
+    ("instagram", ("instagram.com", "instagr.am")),
+    ("facebook", ("facebook.com", "fb.watch", "fb.me", "fb.com")),
+    ("twitter", ("twitter.com", "x.com", "t.co", "vxtwitter.com", "fxtwitter.com")),
     ("vimeo", ("vimeo.com",)),
     ("acfun", ("acfun.cn",)),
     ("ixigua", ("ixigua.com",)),
@@ -333,6 +344,26 @@ def require_share_urls(value: str | bytes, limit: int = 10) -> list[ShareURL]:
     return links
 
 
+def clean_platform_share_target(
+    value: str | bytes,
+    platform: str,
+    *,
+    limit: int = 20,
+) -> tuple[str, list[ShareURL]]:
+    """清洗单目标输入，并优先返回分享文案中属于指定平台的链接。
+
+    监控、采集等单目标表单既允许直接填写平台 ID，也允许粘贴整段分享
+    文案。没有链接时保留规范化后的原输入，让上层继续按 ID/关键词解析；
+    有多个链接时只选择与当前平台匹配的第一条，同时把全部识别结果返回给
+    上层，以便生成“平台不匹配”这类更明确的错误提示。
+    """
+    normalized = normalize_share_text(value)
+    links = extract_share_urls(normalized, limit=max(1, min(int(limit), 20)))
+    match_platform = "wechat" if platform == "shipinhao" else platform
+    selected = next((item for item in links if item.platform == match_platform), None)
+    return (selected.url if selected else normalized.strip()), links
+
+
 def is_private_url(url: str) -> bool:
     """判断显式 localhost/内网 IP；域名不做 DNS 查询，避免解析阶段产生网络请求。"""
     try:
@@ -393,16 +424,17 @@ def _is_audio_quality(quality: str) -> bool:
 
 
 def _find_ffmpeg() -> str:
-    """优先使用系统 ffmpeg，找不到时使用 Python 依赖附带的可执行文件。"""
-    executable = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe")
-    if executable:
-        return executable
-    try:
-        from imageio_ffmpeg import get_ffmpeg_exe  # type: ignore
-        executable = get_ffmpeg_exe()
-    except Exception:
-        return ""
-    return executable if executable and Path(executable).is_file() else ""
+    from app.runtime_tools import find_ffmpeg
+    return find_ffmpeg()
+
+
+def _find_node() -> str:
+    from app.runtime_tools import find_node
+    return find_node()
+
+
+def _is_youtube_url(url: str) -> bool:
+    return detect_platform(url) == "youtube"
 
 
 def _download_format_options(quality: str, ffmpeg_location: str = "") -> dict[str, Any]:
@@ -545,6 +577,8 @@ class ShareDownloader:
         options: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
+            "no_color": True,
+            "noprogress": True,
             "logger": logger,
             "socket_timeout": self.timeout,
             "retries": 3,
@@ -562,11 +596,67 @@ class ShareDownloader:
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
             },
         }
-        if proxy:
-            options["proxy"] = proxy
+        node_path = _find_node()
+        if node_path:
+            options["js_runtimes"] = {"node": {"path": str(node_path)}}
+        from app.netfp import curl_proxy_url
+        # 显式传入空字符串可禁止 yt-dlp 隐式读取系统注册表/环境变量代理；socks5 自动转 socks5h 走远端 DNS
+        options["proxy"] = curl_proxy_url(proxy) if proxy else ""
         if cookie_file:
             options["cookiefile"] = cookie_file
         return options
+
+    @staticmethod
+    def _youtube_attempt_options(
+        base_options: dict[str, Any],
+        *,
+        quality: str = "highest",
+        ffmpeg_location: str = "",
+    ) -> list[dict[str, Any]]:
+        """构造 YouTube 多客户端回退配置：
+        1) 默认客户端（无 PO Token 限制的视频 / Shorts 可拿到高清 DASH + FFmpeg 无损合流）；
+        2) android 客户端单流封装（规避 YouTube 对 android_vr/DASH >2MB 无 PO Token 返回 403 Forbidden）；
+        3) android_vr + tv + ios 兜底。
+        注意移动端 Innertube 客户端不强塞桌面 UA，避免客户端校验失败。
+        """
+        primary = dict(base_options)
+        primary.pop("cookiefile", None)
+
+        audio_only = _is_audio_quality(quality)
+        android_opts = dict(primary)
+        android_opts.pop("http_headers", None)
+        android_opts["extractor_args"] = {"youtube": {"player_client": ["android"]}}
+        if audio_only:
+            android_opts["format"] = "ba/b[ext=mp4][acodec!=none]/b" if ffmpeg_location else "ba/b"
+        else:
+            android_opts["format"] = "best[ext=mp4][acodec!=none][vcodec!=none]/best[ext=mp4]/best"
+            android_opts.pop("merge_output_format", None)
+
+        fallback_opts = dict(primary)
+        fallback_opts.pop("http_headers", None)
+        fallback_opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv", "ios"]}}
+
+        return [primary, android_opts, fallback_opts]
+
+    @staticmethod
+    def _cleanup_partial_downloads(job_dir: Path, temp_dir: Path) -> None:
+        """清理上一轮失败残留的 .part / 分离 DASH 临时流，保留后续成功产物干净。"""
+        for folder in (temp_dir, job_dir):
+            if not folder.exists():
+                continue
+            for p in list(folder.rglob("*")):
+                if not p.is_file():
+                    continue
+                low = p.name.lower()
+                if (
+                    folder == temp_dir
+                    or p.suffix.lower() in {".part", ".ytdl"}
+                    or re.search(r"\.f\d+\.(mp4|m4a|webm|mkv)$", low)
+                ):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def _inspect_sync(
         self,
@@ -603,7 +693,7 @@ class ShareDownloader:
         proxy: str = "",
         cookie_file: str = "",
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await run_in_media_pool(
             self._inspect_sync, url, proxy=proxy, cookie_file=cookie_file
         )
 
@@ -618,8 +708,12 @@ class ShareDownloader:
         proxy: str = "",
         cookie_file: str = "",
         max_filesize_mb: int = 0,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         self._check_url(url)
+        if cancel_event is not None and cancel_event.is_set():
+            raise ShareDownloadError("下载已取消")
         yt_dlp = self._load_yt_dlp()
         logger = _YDLLogger()
         root = self.output_dir.resolve()
@@ -635,7 +729,16 @@ class ShareDownloader:
         ffmpeg_location = _find_ffmpeg()
         has_ffmpeg = bool(ffmpeg_location)
 
+        def emit_progress() -> None:
+            if on_progress is not None:
+                try:
+                    on_progress(dict(progress))
+                except Exception:
+                    pass
+
         def hook(data: dict[str, Any]) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ShareDownloadError("下载已取消")
             status = str(data.get("status") or "")
             progress["status"] = status
             for key in (
@@ -644,6 +747,19 @@ class ShareDownloader:
             ):
                 if data.get(key) is not None:
                     progress[key] = _json_value(data.get(key))
+            info_dict = data.get("info_dict")
+            if isinstance(info_dict, dict) and info_dict.get("title") and not progress.get("title"):
+                progress["title"] = str(info_dict.get("title") or "")[:200]
+            emit_progress()
+
+        def post_hook(data: dict[str, Any]) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ShareDownloadError("下载已取消")
+            pp_status = str(data.get("status") or "")
+            if pp_status == "started":
+                progress["status"] = "postprocessing"
+                progress["postprocessor"] = str(data.get("postprocessor") or "")
+                emit_progress()
 
         options = self._base_options(logger=logger, proxy=proxy, cookie_file=cookie_file)
         options.update({
@@ -673,6 +789,7 @@ class ShareDownloader:
             "writeautomaticsub": bool(save_subtitles),
             "subtitleslangs": ["zh-Hans", "zh-Hant", "zh", "en"],
             "progress_hooks": [hook],
+            "postprocessor_hooks": [post_hook],
         })
         options.update(_download_format_options(quality, ffmpeg_location))
         if max_filesize_mb:
@@ -680,16 +797,36 @@ class ShareDownloader:
                 raise ShareDownloadError("max_filesize_mb 必须大于 0")
             options["max_filesize"] = int(max_filesize_mb) * 1024 * 1024
 
+        attempts = (
+            self._youtube_attempt_options(
+                options, quality=quality, ffmpeg_location=ffmpeg_location
+            )
+            if _is_youtube_url(url)
+            else [options]
+        )
+        info: Any = None
+        last_exc: Exception | None = None
+        last_detail = ""
         try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(url, download=True)
-        except Exception as exc:
-            detail = logger.errors[-1] if logger.errors else str(exc)
-            files = _list_output_files(job_dir)
-            raise ShareDownloadError(
-                f"{_clean_ydl_error(detail)}"
-                + (f"；已保留 {len(files)} 个临时/附属文件：{job_dir}" if files else "")
-            ) from exc
+            for idx, attempt_opts in enumerate(attempts):
+                if idx > 0:
+                    self._cleanup_partial_downloads(job_dir, temp_dir)
+                    logger.errors.clear()
+                try:
+                    with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                    last_exc = None
+                    last_detail = ""
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    last_detail = logger.errors[-1] if logger.errors else str(exc)
+            if last_exc is not None:
+                files = _list_output_files(job_dir)
+                raise ShareDownloadError(
+                    f"{_clean_ydl_error(last_detail or str(last_exc))}"
+                    + (f"；已保留 {len(files)} 个临时/附属文件：{job_dir}" if files else "")
+                ) from last_exc
         finally:
             try:
                 if temp_dir.exists() and not any(temp_dir.iterdir()):
@@ -731,8 +868,10 @@ class ShareDownloader:
         proxy: str = "",
         cookie_file: str = "",
         max_filesize_mb: int = 0,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await run_in_media_pool(
             self._download_sync,
             url,
             quality=quality,
@@ -742,6 +881,8 @@ class ShareDownloader:
             proxy=proxy,
             cookie_file=cookie_file,
             max_filesize_mb=max_filesize_mb,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
         )
 
 
@@ -752,6 +893,9 @@ def _clean_ydl_error(message: str) -> str:
     clean = _ANSI_RE.sub("", str(message or "")).strip()
     clean = re.sub(r"(?i)^error:\s*", "", clean)
     lowered = clean.lower()
+    if "fresh cookies" in lowered:
+        return ("抖音要求刷新浏览器会话 Cookie（不一定代表账号失效）；"
+                "请选择抖音账号并使用混合或浏览器读取模式后重试")
     if (
         "unsupported url" in lowered
         and (

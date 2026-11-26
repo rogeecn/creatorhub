@@ -5,7 +5,6 @@
   - 独立代理 / UA / 视口 / 时区 / 指纹
 常驻这些 context 并按 LRU 控制同时存活数量(省内存)。
 登录/发布用同一 profile 的**有头** context(headless=False)。
-对应原项目用 chromedp 的角色。
 """
 from __future__ import annotations
 
@@ -14,8 +13,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import time
+import uuid
 from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from patchright.async_api import BrowserContext, async_playwright
@@ -30,16 +32,71 @@ from .backends import (
     BrowserBackendUnavailableError,
     FingerprintChromiumBackend,
 )
-from .identity import Identity, fingerprint_script
+from .identity import (
+    Identity,
+    build_user_agent_for_traits,
+    fingerprint_script,
+    resolve_effective_fingerprint_traits,
+)
 from .cdp import (CdpLaunchError, CdpProfileConflictError, CdpProxyError,
-                  CdpProxyAuthController, XhsCdpBackend)
-from .proxy import ProxyConfigError, ProxyPlan, try_proxy_plan
+                  CdpProxyAuthController, XhsCdpBackend, profile_is_locked)
+from .proxy import (HttpProxyAuthRelay, ProxyConfigError, ProxyPlan,
+                    Socks5AuthRelay, try_proxy_plan)
 from .xhs_interaction import XhsInteractionPolicy, XhsVisibleActionGate
 
 _PROXY_WEBRTC_ARGS = [
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
 ]
+
+# Unprefixed www.rednote.com/explore & /login 302-redirect via EdgeOne to
+# domestic www.xiaohongshu.com. Intercept both domestic xiaohongshu.com hosts
+# and those unprefixed 302 entrypoints before Chromium follows the redirect.
+_REDNOTE_DOMESTIC_GUARD_RE = re.compile(
+    r"^https?://(?:"
+    r"(?:[a-z0-9-]+\.)*xiaohongshu\.com(?::\d+)?(?:/|$)"
+    r"|(?:www\.)?rednote\.com/(?:explore|login)(?:[/?#]|$)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+async def install_rednote_domain_guard(ctx: Any) -> None:
+    """Block domestic ``xiaohongshu.com`` leakage inside a Rednote BrowserContext."""
+    if ctx is None or getattr(ctx, "_rednote_domain_guard_installed", False):
+        return
+    route_fn = getattr(ctx, "route", None)
+    if not callable(route_fn):
+        return
+    from ..platforms.rednote.domains import FRONT_HOME_PAGE_URL
+
+    async def _guard(route):
+        req = route.request
+        is_main_nav = False
+        try:
+            is_main_nav = (
+                bool(req.is_navigation_request())
+                and req.frame == req.frame.page.main_frame
+            )
+        except Exception:
+            is_main_nav = getattr(req, "resource_type", "") == "document"
+        if is_main_nav:
+            body = (
+                '<!doctype html><meta charset="utf-8">'
+                f'<meta http-equiv="refresh" content="0;url={FRONT_HOME_PAGE_URL}">'
+                f"<script>location.replace({json.dumps(FRONT_HOME_PAGE_URL)});</script>"
+            )
+            await route.fulfill(
+                status=200,
+                content_type="text/html; charset=utf-8",
+                body=body,
+            )
+            return
+        await route.abort()
+
+    with suppress(Exception):
+        await route_fn(_REDNOTE_DOMESTIC_GUARD_RE, _guard)
+        setattr(ctx, "_rednote_domain_guard_installed", True)
 
 # 存量 legacy 账号必须保持原来的启动参数，避免已建立的浏览器画像突然漂移。
 _LEGACY_ARGS = [
@@ -120,14 +177,15 @@ class _ProfileProcessLock:
 
 
 def _parse_proxy(s: str) -> Optional[Dict[str, str]]:
-    """把 http://user:pass@host:port / socks5://host:port 解析成 Patchright proxy 配置。"""
+    """把标准代理 URL 或服务商导出格式解析成 Patchright proxy 配置。"""
     plan = try_proxy_plan(s)
     return plan.playwright() if plan else None
 
 
 def normalize_proxy(s: str) -> str:
     """把用户输入规范成带协议头的代理 URL(httpx 必须带 scheme)。
-    裸 host:port -> http://host:port;保留账号密码;无法解析则原样返回。
+    服务商导出格式统一为 URL；裸 host:port 默认 HTTP；保留账号密码。
+    无效或有歧义的输入原样返回，由调用方执行校验。
     例:'1.2.3.4:8080' -> 'http://1.2.3.4:8080'。"""
     s = (s or "").strip()
     plan = try_proxy_plan(s)
@@ -196,7 +254,7 @@ class BrowserManager:
                  xhs_cdp_idle_seconds: int | None = None,
                  resident_sessions: bool = True,
                  session_idle_seconds: int = 1800,
-                 native_write_gate_enabled: bool = True,
+                 native_write_gate_enabled: bool = False,
                  native_write_require_system_chrome: bool = True,
                  native_write_require_verified_proxy: bool = True,
                  native_write_proxy_max_age_seconds: int = 86400,
@@ -206,11 +264,13 @@ class BrowserManager:
                  fingerprint_chromium_allow_headless: bool = False,
                  fingerprint_chromium_platform: str = "auto",
                  fingerprint_chromium_runtimes: list[dict] | None = None,
-                 fingerprint_default_runtime_id: str = ""):
+                 fingerprint_default_runtime_id: str = "",
+                 douyin_read_session_callback=None):
         self.default_ua = default_ua
         self.profiles_root = profiles_root
         self.max_live = max(1, max_live)
         self._native_ua_callback = native_ua_callback
+        self._douyin_read_session_callback = douyin_read_session_callback
         # ``playwright`` 是 1.61 以前配置文件使用的后端名；读取时平滑
         # 迁移到 Patchright，避免升级后意外切回 auto/CDP。
         requested_mode = "patchright" if xhs_browser_mode == "playwright" else xhs_browser_mode
@@ -277,11 +337,14 @@ class BrowserManager:
         self._fingerprint_backend = self._default_fingerprint_backend()
         self._pw = None
         self._contexts: Dict[Any, BrowserContext] = {}   # key -> 持久化 context
+        self._startup_pages: Dict[Any, tuple] = {}
+        self._douyin_api_observers: Dict[Any, tuple] = {}
         self._cdp_sessions: Dict[Any, Any] = {}
         self._backend_by_key: Dict[Any, str] = {}
         self._runtime_by_key: Dict[Any, str] = {}
         self._fallback_reason_by_key: Dict[Any, str] = {}
         self._proxy_signature_by_key: Dict[Any, str] = {}
+        self._proxy_relays: Dict[Any, HttpProxyAuthRelay | Socks5AuthRelay] = {}
         self._profile_process_locks: Dict[Any, _ProfileProcessLock] = {}
         self._cdp_backend = None
         self.xhs_interaction = XhsInteractionPolicy()
@@ -349,6 +412,30 @@ class BrowserManager:
                 return candidate
         return FingerprintChromiumBackend("")
 
+    def _available_fingerprint_runtime_ids(self) -> List[str]:
+        return [
+            runtime_id
+            for runtime_id, backend in self._fingerprint_backends.items()
+            if self._fingerprint_runtime_enabled.get(runtime_id, False)
+            and backend.available
+        ]
+
+    def _has_available_fingerprint_runtime(self) -> bool:
+        return bool(self._available_fingerprint_runtime_ids())
+
+    def pick_runtime_for_seed(self, fp_seed: str = "") -> str:
+        """为新建账号确定性挑选一个已启用且可用的指纹内核（多内核时自动分散）。"""
+        available = self._available_fingerprint_runtime_ids()
+        if not available:
+            return self.default_fingerprint_runtime_id
+        if len(available) == 1:
+            return available[0]
+        digest = hashlib.sha256(
+            f"creatorhub-rt-v1|{fp_seed or '0'}".encode("utf-8")
+        ).digest()
+        idx = int.from_bytes(digest[:4], "big") % len(available)
+        return available[idx]
+
     def effective_fingerprint_runtime_id(self, identity: Identity) -> str:
         requested = str(
             getattr(identity, "browser_runtime_id", "") or "").strip()
@@ -401,7 +488,7 @@ class BrowserManager:
         )
 
     def environment_check_status(self, identity: Identity) -> Dict[str, Any]:
-        """Return the BrowserScan prompt state without launching a browser.
+        """Return the environment-check prompt state without launching a browser.
 
         A marker is valid only for the complete environment signature. Changing
         runtime, proxy, viewport or fingerprint settings therefore makes the
@@ -411,7 +498,7 @@ class BrowserManager:
         enabled = effective == FINGERPRINT_CHROMIUM_BACKEND
         base: Dict[str, Any] = {
             "enabled": enabled,
-            "provider": "BrowserScan",
+            "provider": "environment-check",
             "url": ENVIRONMENT_CHECK_URL,
             "required": False,
             "last_opened_at": None,
@@ -450,7 +537,7 @@ class BrowserManager:
             "version": _ENVIRONMENT_CHECK_MARKER_VERSION,
             "signature": self._environment_check_signature(identity),
             "opened_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "provider": "BrowserScan",
+            "provider": "environment-check",
             "url": ENVIRONMENT_CHECK_URL,
         }
         temporary = marker_path.with_suffix(".tmp")
@@ -463,7 +550,7 @@ class BrowserManager:
     async def open_environment_check(
             self, identity: Identity, *, context: BrowserContext | None = None,
             force: bool = False, bring_to_front: bool = False):
-        """Open BrowserScan in a separate tab for a fingerprint environment.
+        """Open the environment diagnostic page in a separate tab.
 
         The native startup ``about:blank`` tab is intentionally preserved. XHS
         login relies on that tab for its first platform navigation; consuming it
@@ -476,8 +563,8 @@ class BrowserManager:
         ctx = context or await self.context_for(identity)
         page = await ctx.new_page()
         try:
-            # ``commit`` keeps the login path responsive while BrowserScan
-            # continues rendering its detailed checks in the visible tab.
+            # ``commit`` keeps the login path responsive while the diagnostic
+            # page continues rendering its detailed checks in the visible tab.
             await page.goto(
                 ENVIRONMENT_CHECK_URL, wait_until="commit", timeout=12_000)
             self._mark_environment_check_opened(identity)
@@ -506,6 +593,7 @@ class BrowserManager:
         for channel in ("chrome", None):
             launch_kwargs: Dict[str, Any] = {
                 "headless": True,
+                "timeout": 8000,
             }
             if channel:
                 launch_kwargs["channel"] = channel
@@ -531,6 +619,7 @@ class BrowserManager:
 
     def _normalize_ua(self, ua: str) -> str:
         """把账号 UA 的 Chrome/Edg 大版本对齐到真实内核版本(未探测到则原样返回)。"""
+        ua = str(ua or "").replace("HeadlessChrome/", "Chrome/")
         if not self._chrome_major or not ua:
             return ua
         v = self._chrome_major
@@ -640,16 +729,17 @@ class BrowserManager:
         return Identity.from_account(acc, self.profiles_root, self.default_ua)
 
     def direct_request_user_agent(self, identity: Identity) -> str:
-        """Return a UA whose Chromium major matches the account runtime.
+        """Return a UA aligned with the account's active browser backend & traits.
 
-        Browser-created cookies are also reused by a few explicit HTTP
-        compatibility paths.  Normalising their UA avoids presenting an old
-        configured Chrome version beside a newer account browser.
+        For Fingerprint Chromium accounts, ensures OS platform, brand (Chrome/Edge),
+        and Chromium major version match the exact engine launch flags — even for
+        cookie-imported accounts that have never launched a browser window yet.
         """
-        ua = str(identity.ua or self.default_ua or "").strip()
+        ua = str(getattr(identity, "ua", "") or "").strip()
         effective = self.effective_browser_backend(identity)
-        major = 0
         if effective == FINGERPRINT_CHROMIUM_BACKEND:
+            backend = None
+            major = 0
             try:
                 backend = self._fingerprint_backend_for(
                     identity, require_available=False)
@@ -657,8 +747,22 @@ class BrowserManager:
                 major = int(head) if head.isdigit() else 0
             except (BrowserBackendUnavailableError, ValueError):
                 major = 0
-        else:
-            major = int(self._chrome_major or 0)
+            if not major:
+                m = re.search(r"Chrome/(\d+)", ua or self.default_ua or "")
+                major = int(m.group(1)) if m else int(self._chrome_major or 146)
+            default_platform = backend.platform if backend is not None else ""
+            traits = resolve_effective_fingerprint_traits(
+                identity, default_platform=default_platform
+            )
+            return build_user_agent_for_traits(
+                platform=traits["platform"],
+                brand=traits["brand"],
+                chrome_major=major,
+                brand_version=traits["brand_version"],
+            )
+
+        ua = ua or str(self.default_ua or "").strip()
+        major = int(self._chrome_major or 0)
         if major and ua:
             ua = re.sub(
                 r"Chrome/\d+(?:\.\d+){0,3}",
@@ -683,6 +787,11 @@ class BrowserManager:
             actual_ua = str(
                 await probe_page.evaluate("navigator.userAgent") or "").strip()
             if actual_ua:
+                # Never persist a background headless marker into the account
+                # identity. A later visible TikTok window would otherwise send
+                # HeadlessChrome in its override and the search page suppresses
+                # result APIs even though the window is visibly headed.
+                actual_ua = actual_ua.replace("HeadlessChrome/", "Chrome/")
                 identity.ua = actual_ua
                 if identity.account_id is not None and self._native_ua_callback:
                     self._native_ua_callback(identity.account_id, actual_ua)
@@ -695,27 +804,28 @@ class BrowserManager:
                     await probe_page.close()
 
     def effective_browser_backend(self, identity: Identity) -> str:
-        """Resolve an account override without silently accepting bad values.
+        """Resolve an account browser backend.
 
-        Xiaohongshu is intentionally pinned to the local/system-Chrome path.
-        Mixing a third-party fingerprint runtime with its own identity surface
-        into an existing account profile creates cross-layer inconsistencies
-        (runtime, UA/client hints, GPU and persisted site state).  Treat that
-        combination as unsupported instead of trying to patch around a device
-        verification page.
+        Accounts using ``default`` follow the global ``default_browser_backend``
+        (including XHS multi-account setups when Fingerprint Chromium is enabled
+        and available, gracefully falling back to ``local`` if no fingerprint
+        runtime is installed on this host). Explicit per-account ``local`` or
+        ``fingerprint_chromium`` choices are always honored.
         """
-        if str(getattr(identity, "platform", "") or "").lower() == "xhs":
-            return LOCAL_BACKEND
         requested = str(
             getattr(identity, "browser_backend", DEFAULT_BACKEND)
             or DEFAULT_BACKEND
         ).strip().lower()
         if requested not in ACCOUNT_BROWSER_BACKENDS:
             requested = DEFAULT_BACKEND
-        return (
-            self.default_browser_backend
-            if requested == DEFAULT_BACKEND else requested
-        )
+        if requested == DEFAULT_BACKEND:
+            if (
+                self.default_browser_backend == FINGERPRINT_CHROMIUM_BACKEND
+                and self._has_available_fingerprint_runtime()
+            ):
+                return FINGERPRINT_CHROMIUM_BACKEND
+            return LOCAL_BACKEND
+        return requested
 
     def backend_status(
             self, requested: str = DEFAULT_BACKEND,
@@ -727,7 +837,17 @@ class BrowserManager:
                 "available": False,
                 "detail": "不支持的浏览器后端",
             }
-        name = self.default_browser_backend if value == DEFAULT_BACKEND else value
+        if value == DEFAULT_BACKEND:
+            name = (
+                FINGERPRINT_CHROMIUM_BACKEND
+                if (
+                    self.default_browser_backend == FINGERPRINT_CHROMIUM_BACKEND
+                    and self._has_available_fingerprint_runtime()
+                )
+                else LOCAL_BACKEND
+            )
+        else:
+            name = value
         if name == FINGERPRINT_CHROMIUM_BACKEND:
             selected_id = str(runtime_id or self.default_fingerprint_runtime_id).strip()
             backend = self._fingerprint_backends.get(selected_id)
@@ -788,28 +908,54 @@ class BrowserManager:
             "runtimes": self.fingerprint_runtime_catalog(),
         }
 
-    def anon_identity(self) -> Identity:
-        return Identity(account_id=None,
-                        profile_dir=str(Path(self.profiles_root) / "_anon"),
-                        ua=self.default_ua)
+    def anon_identity(self, *, proxy: str = "", platform: str = "") -> Identity:
+        from .identity import default_locale_for_platform, default_tz_for_platform
+        isolated_dir = Path(self.profiles_root) / "_anon" / f"session_{uuid.uuid4().hex}"
+        return Identity(
+            account_id=None,
+            profile_dir=str(isolated_dir),
+            identity_mode="native",
+            proxy=str(proxy or "").strip(),
+            ua=self.default_ua,
+            platform=str(platform or ""),
+            timezone_id=default_tz_for_platform(platform),
+            locale=default_locale_for_platform(platform),
+            fp_seed=uuid.uuid4().hex,
+        )
 
     def _uses_xhs_cdp(self, identity: Identity) -> bool:
         return (
-            identity.platform == "xhs"
+            identity.platform in {"xhs", "rednote"}
             and self.xhs_browser_mode in {"auto", "cdp"}
             and self.effective_browser_backend(identity) == LOCAL_BACKEND
         )
 
     @staticmethod
-    def _xhs_proxy_plan(identity: Identity) -> ProxyPlan | None:
+    def _strict_proxy_plan(identity: Identity) -> ProxyPlan | None:
+        raw = str(getattr(identity, "proxy", "") or "").strip()
+        if not raw:
+            return None
         try:
-            return ProxyPlan.parse(identity.proxy)
+            return ProxyPlan.parse(raw)
         except ProxyConfigError as exc:
-            raise CdpProxyError(str(exc)) from None
+            if identity.platform in {"xhs", "rednote"}:
+                raise CdpProxyError(str(exc)) from None
+            raise
+
+    @classmethod
+    def _xhs_proxy_plan(cls, identity: Identity) -> ProxyPlan | None:
+        return cls._strict_proxy_plan(identity)
+
+    @staticmethod
+    def _normalize_lock_key(key: Any) -> Any:
+        if isinstance(key, str) and key.startswith("acc:") and key[4:].isdigit():
+            return int(key[4:])
+        return key
 
     def lock_for(self, key) -> asyncio.Lock:
-        """每账号串行锁:同一账号同一时刻只允许一个浏览器动作。"""
-        return self._locks.setdefault(key, asyncio.Lock())
+        """每账号串行锁:统一归一化 acc:<id> 与 <id>，保证引擎与浏览器层互斥同一把锁。"""
+        norm_key = self._normalize_lock_key(key)
+        return self._locks.setdefault(norm_key, asyncio.Lock())
 
     @staticmethod
     def proxy_signature(proxy: str) -> str:
@@ -941,7 +1087,8 @@ class BrowserManager:
         proxy = str(getattr(account, "proxy", "") or "").strip()
         if not proxy or not self.native_write_require_verified_proxy:
             return ""
-        if getattr(account, "proxy_status", "unknown") != "ok":
+        if getattr(account, "proxy_status", "unknown") not in {
+                "ok", "rotating", "drifted"}:
             return "write_env_blocked:账号代理尚未通过浏览器出口验证"
         signature = self.proxy_signature(proxy)
         if not getattr(account, "exit_ip", "") \
@@ -962,6 +1109,17 @@ class BrowserManager:
     async def _launch_persistent(self, identity: Identity, headless: bool = True
                                  ) -> BrowserContext:
         effective_backend = self.effective_browser_backend(identity)
+        if (effective_backend != FINGERPRINT_CHROMIUM_BACKEND
+                and self._browser_channel is None
+                and os.environ.get("CREATORHUB_BROWSER_AUTO_INSTALL") == "1"):
+            from .runtime_install import ensure_chromium
+            executable = self._pw.chromium.executable_path
+            if not Path(executable).is_file():
+                # Chrome may have been installed since the service started.
+                self._chrome_major = await self._detect_chrome_major()
+                if self._browser_channel is None:
+                    await asyncio.to_thread(ensure_chromium, executable)
+                    self._chrome_major = await self._detect_chrome_major()
         fingerprint_backend = None
         runtime_id = ""
         if effective_backend == FINGERPRINT_CHROMIUM_BACKEND:
@@ -971,6 +1129,16 @@ class BrowserManager:
         else:
             pdir = Path(identity.profile_dir)
         pdir.mkdir(parents=True, exist_ok=True)
+        # Chrome 会把相同 Profile 的持久化启动转发给已运行的浏览器后退出，
+        # Patchright 随后表现为 TargetClosedError。先探测原生锁，将其转换为
+        # 明确的 Profile 冲突，并避免在已有窗口中重复创建 about:blank 标签页。
+        if profile_is_locked(pdir):
+            # 刚关闭的 Chromium 在写回 Profile 时可能短暂持有文件句柄，
+            # 先等待一小段时间；如果仍被占用，则不再启动新的浏览器。
+            await asyncio.sleep(0.25)
+        if profile_is_locked(pdir):
+            raise BrowserProfileConflictError(
+                f"Chrome profile is already in use: {pdir}")
         was_empty = not any(p.name != ".browser.lock" for p in pdir.iterdir())
         if fingerprint_backend is not None and was_empty:
             self._seed_fingerprint_profile_preferences(pdir)
@@ -992,15 +1160,16 @@ class BrowserManager:
         # 使用沙箱，新旧账号都显式开启，避免安全警告和不必要的启动差异。
         if os.name == "nt":
             kwargs["chromium_sandbox"] = True
+        ignore_default_args: List[str] = []
         if fingerprint_plan is not None:
             kwargs["executable_path"] = fingerprint_plan.executable_path
             # Fingerprint Chromium provides its own native automation surface.
             # Patchright's Chromium default would otherwise add this switch,
             # expose an unsupported-command-line warning, and make the first
             # site navigation differ from a normal user-opened window.
-            kwargs["ignore_default_args"] = [
-                "--disable-blink-features=AutomationControlled",
-            ]
+            ignore_default_args.append(
+                "--disable-blink-features=AutomationControlled"
+            )
         elif self._browser_channel:
             kwargs["channel"] = self._browser_channel
         # Engine-level fingerprint runtimes own the entire identity surface;
@@ -1010,22 +1179,37 @@ class BrowserManager:
             and fingerprint_plan is None
         )
         if legacy:
+            legacy_args = list(_LEGACY_ARGS)
+            if not str(identity.proxy or "").strip():
+                legacy_args.append("--proxy-bypass-list=channels.weixin.qq.com")
             kwargs.update(
-                args=list(_LEGACY_ARGS),
+                args=legacy_args,
                 viewport={"width": identity.viewport_w, "height": identity.viewport_h},
                 locale=identity.locale or "zh-CN",
                 timezone_id=identity.timezone_id or "Asia/Shanghai",
                 user_agent=ua,
-                # 存量账号保持既有画像，避免已建立的 profile 突然漂移。
                 geolocation=identity.geolocation,
                 permissions=["geolocation"],
             )
-        proxy = _parse_proxy(identity.proxy)
+        proxy_plan = self._strict_proxy_plan(identity)
+        proxy = proxy_plan.playwright() if proxy_plan else None
+        relay = None
+        if proxy_plan is not None and proxy_plan.authenticated:
+            if proxy_plan.scheme in {"http", "https"}:
+                relay = HttpProxyAuthRelay(proxy_plan)
+                await relay.start()
+                proxy = {"server": relay.chrome_server}
+            elif proxy_plan.scheme == "socks5":
+                relay = Socks5AuthRelay(proxy_plan)
+                await relay.start()
+                proxy = {"server": relay.chrome_server}
         if fingerprint_plan is not None:
             args = list(fingerprint_plan.args)
             args.append(
                 f"--window-size={int(identity.viewport_w)},{int(identity.viewport_h)}")
-            if proxy and str(identity.fp_webrtc_mode or "conceal") != "allow":
+            if not proxy:
+                args.append("--proxy-bypass-list=channels.weixin.qq.com")
+            if str(identity.fp_webrtc_mode or "conceal") != "allow":
                 for item in _PROXY_WEBRTC_ARGS:
                     if item not in args:
                         args.append(item)
@@ -1040,20 +1224,63 @@ class BrowserManager:
             if geo_permission == "allow":
                 kwargs["permissions"] = ["geolocation"]
         elif not legacy:
-            # native 账号使用 Chrome/操作系统自己的视口、语言、时区与硬件画像。
-            # 仅在显式配置代理时约束 WebRTC，避免 UDP 绕过代理出口。
+            # native + local 账号保留 Chrome 原生硬件栈，同时严格对齐代理出口对应的时区、语言与 WebRTC 隔离。
             kwargs["no_viewport"] = True
-            if proxy:
-                kwargs["args"] = list(_PROXY_WEBRTC_ARGS)
+            native_args = list(_PROXY_WEBRTC_ARGS)
+            if not proxy:
+                native_args.append("--proxy-bypass-list=channels.weixin.qq.com")
+            loc = str(identity.locale or "").strip()
+            if loc:
+                native_args.append(f"--lang={loc}")
+                kwargs["locale"] = loc
+            tz = str(identity.timezone_id or "").strip()
+            if tz:
+                kwargs["timezone_id"] = tz
+            if identity.geo_lat or identity.geo_lon:
+                kwargs["geolocation"] = identity.geolocation
+                if str(identity.fp_geolocation_permission or "allow").lower() == "allow":
+                    kwargs["permissions"] = ["geolocation"]
+            kwargs["args"] = native_args
         if proxy:
             kwargs["proxy"] = proxy
+            if proxy_plan is not None and proxy_plan.scheme == "socks5":
+                # Patchright 遇到 socks5:// 会默认追加 --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE <host>"，
+                # 触发 Chromium 顶部「不受支持的命令行标记」警告横幅。Chromium 的 --proxy-server=socks5://
+                # 本身已由远端代理解析域名(ATYP=0x03)，配合默认 --disable-background-networking 即可避免本地预解析。
+                from urllib.parse import urlsplit
+                parsed_host = (urlsplit(proxy["server"]).hostname or "").lower()
+                socks_host = f"[{parsed_host}]" if ":" in parsed_host else parsed_host
+                if socks_host:
+                    ignore_default_args.append(
+                        f'--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE {socks_host}"'
+                    )
+        if ignore_default_args:
+            kwargs["ignore_default_args"] = ignore_default_args
         try:
             ctx = await self._pw.chromium.launch_persistent_context(**kwargs)
-        except Exception:
+        except Exception as exc:
+            if relay is not None:
+                with suppress(Exception):
+                    await relay.close()
+            # 浏览器可能在预检查之后、真正启动之前抢先取得原生锁。此时 Chrome
+            # 会把启动转发给现有会话，Patchright 抛出 TargetClosedError。将其
+            # 转换为明确的 Profile 冲突，避免向上层暴露误导性的自动化错误。
+            if profile_is_locked(pdir):
+                await asyncio.sleep(0.25)
+                if profile_is_locked(pdir):
+                    self._release_profile_lock(identity.key)
+                    raise BrowserProfileConflictError(
+                        f"Chrome profile is already in use: {pdir}") from exc
             self._release_profile_lock(identity.key)
             raise
+        if relay is not None:
+            previous = self._proxy_relays.pop(identity.key, None)
+            if previous is not None and previous is not relay:
+                with suppress(Exception):
+                    await previous.close()
+            self._proxy_relays[identity.key] = relay
         with suppress(Exception):
-            ctx.on("close", lambda *_: self._release_profile_lock(identity.key))
+            ctx.on("close", lambda *_: self._forget_closed_context(ctx))
         if not legacy:
             # Persist the UA exposed by this exact native context. It is
             # diagnostic state only; native launches still omit any override.
@@ -1067,7 +1294,8 @@ class BrowserManager:
                 pass
         if legacy and identity.fp_seed:
             try:
-                await ctx.add_init_script(fingerprint_script(identity.fp_seed, ua))
+                await ctx.add_init_script(
+                    fingerprint_script(identity.fp_seed, ua, identity.locale))
             except Exception:
                 pass
         # 登录态桥接:
@@ -1077,6 +1305,20 @@ class BrowserManager:
         #    正好会经过这条路径。只补缺失项，不覆盖 profile 中更新过的 Cookie。
         await self._bridge_identity_cookies(
             ctx, identity, assume_empty=was_empty)
+        if identity.platform == "rednote":
+            await install_rednote_domain_guard(ctx)
+        if (identity.platform == "douyin" and identity.account_id is not None
+                and self._douyin_read_session_callback is not None):
+            from .douyin_api_session import observe_douyin_api_session
+            observer = observe_douyin_api_session(ctx, identity, self._douyin_read_session_callback)
+            self._douyin_api_observers[identity.key] = (ctx, observer)
+
+            def forget_observer(*_):
+                entry = self._douyin_api_observers.get(identity.key)
+                if entry and entry[0] is ctx:
+                    self._douyin_api_observers.pop(identity.key, None)
+
+            ctx.on("close", forget_observer)
         return ctx
 
     @staticmethod
@@ -1129,6 +1371,7 @@ class BrowserManager:
 
     async def _close_key_unlocked(self, key: Any) -> None:
         ctx = self._contexts.pop(key, None)
+        self._startup_pages.pop(key, None)
         session = self._cdp_sessions.pop(key, None)
         self._task_pages.pop(key, None)
         self._last_used.pop(key, None)
@@ -1136,7 +1379,10 @@ class BrowserManager:
         self._runtime_by_key.pop(key, None)
         self._fallback_reason_by_key.pop(key, None)
         self._proxy_signature_by_key.pop(key, None)
+        relay = self._proxy_relays.pop(key, None)
         try:
+            if ctx is not None:
+                await self._flush_douyin_api_observer(key, ctx)
             if session is not None and self._cdp_backend is not None:
                 with suppress(Exception):
                     await self._cdp_backend.close(session)
@@ -1145,6 +1391,87 @@ class BrowserManager:
                 with suppress(Exception):
                     await ctx.close()
         finally:
+            observer = self._douyin_api_observers.get(key)
+            if observer and observer[0] is ctx:
+                self._douyin_api_observers.pop(key, None)
+            if relay is not None:
+                with suppress(Exception):
+                    await relay.close()
+            self._release_profile_lock(key)
+            if isinstance(key, str) and key.startswith("_anon:"):
+                self._cleanup_anon_dir_by_key(key)
+
+    def _cleanup_anon_dir_by_key(self, key: str) -> None:
+        anon_root = (Path(self.profiles_root) / "_anon").resolve()
+        if not anon_root.is_dir():
+            return
+        for child in anon_root.iterdir():
+            try:
+                norm = os.path.normcase(str(child.resolve()))
+                digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+                if f"_anon:{digest}" == key:
+                    shutil.rmtree(child, ignore_errors=True)
+                    break
+            except Exception:
+                continue
+
+    @staticmethod
+    async def _apply_cdp_locality_alignment(page: Any, identity: Identity) -> None:
+        """通过引擎级 CDP Emulation 将系统 Chrome 页面时区/语言/经纬度对齐至账号代理出口地。
+        不注入任何 JS 原型补丁，也不启用 Runtime.enable。"""
+        ctx = getattr(page, "context", None)
+        new_cdp = getattr(ctx, "new_cdp_session", None) if ctx is not None else None
+        if not callable(new_cdp):
+            return
+        tz = str(getattr(identity, "timezone_id", "") or "").strip()
+        loc = str(getattr(identity, "locale", "") or "").strip()
+        has_geo = bool(getattr(identity, "geo_lat", 0.0) or getattr(identity, "geo_lon", 0.0))
+        if not (tz or loc or has_geo):
+            return
+        cdp = None
+        try:
+            cdp = await new_cdp(page)
+            if tz:
+                with suppress(Exception):
+                    await cdp.send("Emulation.setTimezoneOverride", {"timezoneId": tz})
+            if loc:
+                with suppress(Exception):
+                    await cdp.send("Emulation.setLocaleOverride", {"locale": loc.replace("-", "_")})
+            if has_geo and str(getattr(identity, "fp_geolocation_permission", "allow")).lower() != "deny":
+                geo = identity.geolocation
+                with suppress(Exception):
+                    await cdp.send("Emulation.setGeolocationOverride", {
+                        "latitude": float(geo["latitude"]),
+                        "longitude": float(geo["longitude"]),
+                        "accuracy": float(geo.get("accuracy", 60)),
+                    })
+        except Exception:
+            pass
+        finally:
+            if cdp is not None:
+                with suppress(Exception):
+                    await cdp.detach()
+
+    def _forget_closed_context(self, ctx: BrowserContext) -> None:
+        """Drop cache entries when callers close a managed context directly."""
+        keys = [key for key, value in self._contexts.items() if value is ctx]
+        for key in keys:
+            self._contexts.pop(key, None)
+            self._startup_pages.pop(key, None)
+            self._cdp_sessions.pop(key, None)
+            self._task_pages.pop(key, None)
+            self._last_used.pop(key, None)
+            self._backend_by_key.pop(key, None)
+            self._runtime_by_key.pop(key, None)
+            self._fallback_reason_by_key.pop(key, None)
+            self._proxy_signature_by_key.pop(key, None)
+            relay = self._proxy_relays.pop(key, None)
+            if relay is not None:
+                with suppress(RuntimeError):
+                    asyncio.create_task(relay.close())
+            observer = self._douyin_api_observers.get(key)
+            if observer and observer[0] is ctx:
+                self._douyin_api_observers.pop(key, None)
             self._release_profile_lock(key)
 
     async def rebind_context(self, old_key: Any, new_key: Any) -> bool:
@@ -1165,6 +1492,8 @@ class BrowserManager:
                 await self._close_key_unlocked(new_key)
             maps = (
                 self._contexts,
+                self._startup_pages,
+                self._douyin_api_observers,
                 self._cdp_sessions,
                 self._task_pages,
                 self._last_used,
@@ -1172,6 +1501,7 @@ class BrowserManager:
                 self._runtime_by_key,
                 self._fallback_reason_by_key,
                 self._proxy_signature_by_key,
+                self._proxy_relays,
                 self._profile_process_locks,
             )
             for mapping in maps:
@@ -1190,9 +1520,7 @@ class BrowserManager:
             runtime_id = (
                 self.effective_fingerprint_runtime_id(identity)
                 if effective_backend == FINGERPRINT_CHROMIUM_BACKEND else "")
-            plan = (self._xhs_proxy_plan(identity)
-                    if identity.platform == "xhs"
-                    else try_proxy_plan(identity.proxy))
+            plan = self._strict_proxy_plan(identity)
             proxy_signature = plan.signature if plan else "direct"
             signature = self._context_signature(
                 identity, effective_backend, runtime_id, proxy_signature)
@@ -1229,16 +1557,16 @@ class BrowserManager:
                     else:
                         ctx = session.context
                         await self._capture_context_ua(ctx, identity)
-                        if plan is not None and plan.scheme in {"http", "https"} \
-                                and plan.authenticated:
-                            session.auth_controller = CdpProxyAuthController(
-                                ctx, plan)
+                        for init_pg in list(getattr(ctx, "pages", ()) or ()):
+                            await self._apply_cdp_locality_alignment(init_pg, identity)
                         await self._bridge_identity_cookies(ctx, identity)
+                        if identity.platform == "rednote":
+                            await install_rednote_domain_guard(ctx)
                         self._cdp_sessions[key] = session
                         self._backend_by_key[key] = "cdp"
                 else:
                     ctx = await self._launch_persistent(
-                        identity, headless=(identity.platform != "xhs"))
+                        identity, headless=(identity.platform not in {"xhs", "rednote"}))
                     self._backend_by_key[key] = (
                         FINGERPRINT_CHROMIUM_BACKEND
                         if effective_backend == FINGERPRINT_CHROMIUM_BACKEND
@@ -1247,6 +1575,9 @@ class BrowserManager:
                     if effective_backend == FINGERPRINT_CHROMIUM_BACKEND:
                         self._runtime_by_key[key] = runtime_id
                 self._contexts[key] = ctx
+                self._startup_pages[key] = tuple(
+                    page for page in (getattr(ctx, "pages", ()) or ())
+                    if getattr(page, "url", "") == "about:blank")
                 # Native/Fingerprint Chromium may fill ``identity.ua`` while
                 # launching the first context. Store the post-launch signature;
                 # keeping the pre-launch (empty-UA) value makes the very next
@@ -1264,8 +1595,7 @@ class BrowserManager:
         """用账号真实 BrowserContext 探测出口，不经独立 HTTP 客户端。"""
         if not self.browser_exit_probe_url:
             raise RuntimeError("未配置 browser_exit_probe_url")
-        ctx = await self.context_for(identity)
-        page = await ctx.new_page()
+        page = await self.new_page(identity, block_media=True)
         try:
             response = await page.goto(
                 self.browser_exit_probe_url, wait_until="domcontentloaded",
@@ -1355,11 +1685,12 @@ class BrowserManager:
             await self.close_context(identity.key)
             ctx = await self.context_for(identity)
             page = await ctx.new_page()
-        session = self._cdp_sessions.get(identity.key)
-        controller = getattr(session, "auth_controller", None)
-        if controller is not None:
-            await controller.install(page)
-        if block_media and identity.platform != "xhs":
+        if (
+            self.effective_browser_backend(identity) == LOCAL_BACKEND
+            and identity.identity_mode == "native"
+        ):
+            await self._apply_cdp_locality_alignment(page, identity)
+        if block_media and identity.platform not in {"xhs", "rednote"}:
             async def _route(route):
                 if route.request.resource_type in ("image", "media", "font"):
                     await route.abort()
@@ -1368,15 +1699,50 @@ class BrowserManager:
             await page.route("**/*", _route)
         return page
 
+    async def _flush_douyin_api_observer(self, key, context) -> None:
+        entry = self._douyin_api_observers.get(key)
+        if entry and entry[0] is context:
+            with suppress(Exception):
+                await entry[1].drain_pending()
+
+    async def release_task_page(self, identity: Identity, page) -> bool:
+        """Close a one-shot task and its otherwise-empty managed browser.
+
+        Call under the account read guard. Only the original startup blank
+        tabs are disposable; another task/user tab (even a new blank tab), a
+        manual window, or a replaced context must never be closed here.
+        """
+        key = identity.key
+        context = getattr(page, "context", None) if page is not None else self._contexts.get(key)
+        if context is not None:
+            await self._flush_douyin_api_observer(key, context)
+        if page is not None:
+            with suppress(Exception):
+                await page.close()
+        async with self._cv_lock:
+            if context is None or self._contexts.get(key) is not context:
+                return False
+            startup = self._startup_pages.get(key, ())
+            try:
+                for remaining in context.pages:
+                    if remaining is page or remaining.is_closed():
+                        continue
+                    if not any(remaining is initial for initial in startup):
+                        return False
+                    if remaining.url != "about:blank":
+                        return False
+            except Exception:
+                # An incomplete inventory is not evidence of an empty window.
+                return False
+            await self._close_key_unlocked(key)
+            return True
+
     async def _visible_task_page(self, identity: Identity):
         """Reuse the account's owned task tab before creating a CDP page.
 
-        Fingerprint Chromium treats the first navigation of its native startup
-        tab differently from a tab created immediately through ``new_page``.
-        Xiaohongshu can redirect that newly-created automation tab to device
-        verification while the startup tab reaches the homepage normally.
-        Reusing only an untouched ``about:blank`` tab also avoids taking over a
-        page that the user already opened manually.
+        Tracks task-tab ownership strictly in Python memory (never writing any
+        marker string to ``window.name`` in the page's JavaScript realm, which
+        would otherwise be readable by first-party anti-bot scripts).
         """
         ctx = await self.context_for(identity)
         owned = self._task_pages.get(identity.key)
@@ -1387,19 +1753,51 @@ class BrowserManager:
             except Exception:
                 pass
             self._task_pages.pop(identity.key, None)
-        for candidate in list(getattr(ctx, "pages", ()) or ()):
+        pages = list(getattr(ctx, "pages", ()) or ())
+        needs_cdp_align = (
+            self.effective_browser_backend(identity) == LOCAL_BACKEND
+            and identity.identity_mode == "native"
+        )
+
+        restored_chat_pages = []
+        for candidate in pages:
             try:
-                if candidate.url != "about:blank" or candidate.is_closed():
-                    continue
+                url = str(candidate.url or "").rstrip("/")
+                if not candidate.is_closed() and url == (
+                        "https://www.xiaohongshu.com/chat"):
+                    restored_chat_pages.append(candidate)
             except Exception:
                 continue
-            session = self._cdp_sessions.get(identity.key)
-            controller = getattr(session, "auth_controller", None)
-            if controller is not None:
-                await controller.install(candidate)
+        if restored_chat_pages:
+            candidate = restored_chat_pages[-1]
+            for duplicate in restored_chat_pages[:-1]:
+                with suppress(Exception):
+                    await duplicate.close()
+            if needs_cdp_align:
+                await self._apply_cdp_locality_alignment(candidate, identity)
             self._task_pages[identity.key] = candidate
             return candidate
+
+        is_patchright = self._backend_by_key.get(identity.key) == "patchright"
+        if not is_patchright:
+            for candidate in pages:
+                try:
+                    if candidate.url != "about:blank" or candidate.is_closed():
+                        continue
+                except Exception:
+                    continue
+                if needs_cdp_align:
+                    await self._apply_cdp_locality_alignment(candidate, identity)
+                self._task_pages[identity.key] = candidate
+                return candidate
+
         page = await self.new_page(identity, block_media=False)
+        if is_patchright:
+            # Patchright 本地 Chrome 启动时的第 1 个 about:blank 会挂载命令行提示横幅，新建干净标签后收起空白页
+            for candidate in pages:
+                with suppress(Exception):
+                    if candidate is not page and candidate.url == "about:blank" and not candidate.is_closed():
+                        await candidate.close()
         self._task_pages[identity.key] = page
         return page
 
@@ -1439,7 +1837,7 @@ class BrowserManager:
         one-shot escape hatch for probes and cleanup-sensitive callers.
         """
         retain = (
-            self.resident_sessions and identity.platform == "xhs"
+            self.resident_sessions and identity.platform in {"xhs", "rednote"}
             if keep_context is None else bool(keep_context)
         )
         nested = self._xhs_visible_gate.owned_by_current_task
@@ -1470,7 +1868,7 @@ class BrowserManager:
         retain the foreground default.
         """
         retain = (
-            self.resident_sessions and identity.platform == "xhs"
+            self.resident_sessions and identity.platform in {"xhs", "rednote"}
             if keep_context is None else bool(keep_context)
         )
         async with self.visible_action(
@@ -1480,6 +1878,7 @@ class BrowserManager:
             page = None
             context = None
             restore_minimized = False
+            minimize_task = None
             page_listeners: dict[int, tuple[Any, tuple[Any, ...]]] = {}
             context_page_listeners: tuple[Any, ...] = ()
             try:
@@ -1506,6 +1905,16 @@ class BrowserManager:
                             candidate,
                             self._listener_snapshot(candidate, "response"),
                         )
+                if restore_minimized and context is not None:
+                    # Minimize before navigation and keep enforcing the state
+                    # while the caller owns the background lease.  XHS can
+                    # restore its native window while /chat initializes, so a
+                    # one-time minimize after DOMContentLoaded is too late and
+                    # causes the login dialog to flash on the desktop.
+                    await self._set_chromium_window_state(
+                        context, page, "minimized")
+                    minimize_task = asyncio.create_task(
+                        self._hold_chromium_window_minimized(context, page))
                 if url:
                     await page.goto(
                         url, wait_until="domcontentloaded", timeout=30_000)
@@ -1513,16 +1922,26 @@ class BrowserManager:
                     await self._set_chromium_window_state(
                         context, page, "minimized")
                 if foreground:
+                    if context is not None and (
+                        await self._chromium_window_state(context, page) == "minimized"
+                    ):
+                        await self._set_chromium_window_state(
+                            context, page, "normal")
                     with suppress(Exception):
                         await page.bring_to_front()
                     title = ""
                     with suppress(Exception):
                         title = await page.title()
+                    default_title = "Rednote" if identity.platform == "rednote" else "小红书"
                     await asyncio.to_thread(
                         bring_window_to_front, snapshot,
-                        CHROMIUM_WINDOW_CLASSES, title or "小红书", 1.5)
+                        CHROMIUM_WINDOW_CLASSES, title or default_title, 1.5)
                 yield page
             finally:
+                if minimize_task is not None:
+                    minimize_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await minimize_task
                 if (restore_minimized and context is not None
                         and page is not None):
                     # Some XHS navigations restore the native window after
@@ -1548,6 +1967,13 @@ class BrowserManager:
                             self._task_pages.pop(identity.key, None)
                         with suppress(Exception):
                             await page.close()
+
+    async def _hold_chromium_window_minimized(self, context, page) -> None:
+        """Prevent a background navigation from restoring its native window."""
+        while True:
+            await self._set_chromium_window_state(
+                context, page, "minimized")
+            await asyncio.sleep(0.1)
 
     @staticmethod
     async def _chromium_window_state(context, page) -> str:
@@ -1590,6 +2016,23 @@ class BrowserManager:
         async with self._cv_lock:
             await self._close_key_unlocked(key)
 
+    async def capture_live_storage_state(self, identity: Identity) -> Optional[dict]:
+        """读取当前已常驻的账号 BrowserContext 最新 storage_state（不主动拉起新浏览器）。"""
+        key = identity.key
+        ctx = self._contexts.get(key)
+        if ctx is None:
+            return None
+        storage_fn = getattr(ctx, "storage_state", None)
+        if not callable(storage_fn):
+            return None
+        try:
+            state = await storage_fn()
+            if isinstance(state, dict) and isinstance(state.get("cookies"), list) and state["cookies"]:
+                return state
+        except Exception:
+            return None
+        return None
+
     async def collect_idle_sessions(self, now: float | None = None) -> int:
         """Close inactive account sessions across all browser backends."""
         if self.session_idle_seconds <= 0:
@@ -1611,8 +2054,16 @@ class BrowserManager:
         return await self.collect_idle_sessions(now=now)
 
     async def open_headed(self, identity: Identity) -> BrowserContext:
-        """Return the shared headed XHS context or a temporary legacy one."""
-        if identity.platform == "xhs":
+        """Return one account-owned headed context.
+
+        Non-XHS accounts used to launch a visible context without registering it
+        in the manager cache. A manual account window could therefore keep the
+        persistent Profile locked while a background reader tried to launch a
+        second Chromium process for the same Profile. Registering the headed
+        context makes reads, account management and manual windows share the
+        already-authenticated session instead of failing with a Profile conflict.
+        """
+        if identity.platform in {"xhs", "rednote"}:
             snapshot = capture_window_snapshot(CHROMIUM_WINDOW_CLASSES)
             ctx = await self.context_for(identity)
             await asyncio.to_thread(bring_window_to_front, snapshot,
@@ -1621,6 +2072,27 @@ class BrowserManager:
         snapshot = capture_window_snapshot(CHROMIUM_WINDOW_CLASSES)
         await self.close_context(identity.key)
         ctx = await self._launch_persistent(identity, headless=False)
+        effective_backend = self.effective_browser_backend(identity)
+        runtime_id = (
+            self.effective_fingerprint_runtime_id(identity)
+            if effective_backend == FINGERPRINT_CHROMIUM_BACKEND else "")
+        proxy_signature = self.proxy_signature(identity.proxy)
+        async with self._cv_lock:
+            self._contexts[identity.key] = ctx
+            self._startup_pages[identity.key] = tuple(
+                page for page in (getattr(ctx, "pages", ()) or ())
+                if getattr(page, "url", "") == "about:blank")
+            self._last_used[identity.key] = time.time()
+            self._backend_by_key[identity.key] = (
+                FINGERPRINT_CHROMIUM_BACKEND
+                if effective_backend == FINGERPRINT_CHROMIUM_BACKEND
+                else "patchright")
+            if runtime_id:
+                self._runtime_by_key[identity.key] = runtime_id
+            self._proxy_signature_by_key[identity.key] = self._context_signature(
+                identity, effective_backend, runtime_id, proxy_signature)
+        with suppress(Exception):
+            ctx.on("close", lambda *_: self._forget_closed_context(ctx))
         await asyncio.to_thread(bring_window_to_front, snapshot,
                                 CHROMIUM_WINDOW_CLASSES, "", 1.5)
         return ctx
@@ -1634,25 +2106,86 @@ class BrowserManager:
                 ctx, identity, overwrite=True)
             yield ctx
         finally:
-            if identity.platform == "xhs":
-                await self.close_context(identity.key)
-            else:
+            await self.close_context(identity.key)
+
+    @asynccontextmanager
+    async def temporary_fresh_headed_context(self, identity: Identity):
+        """Open one isolated visible context while preserving account cookies.
+
+        Douyin can bind a verification state to the persistent browser profile even
+        after the signed read API starts returning verification_required. A unique
+        profile gives the idempotent browser retry a clean security context while
+        keeping the account cookie bridge and stable device identity unchanged.
+        """
+        profile = (Path(self.profiles_root) / "_douyin_read"
+                   / f"acc_{identity.account_id or 'anon'}_{uuid.uuid4().hex}")
+        fresh_identity = replace(
+            identity,
+            account_id=None,
+            profile_dir=str(profile),
+        )
+        ctx = None
+        try:
+            ctx = await self._launch_persistent(fresh_identity, headless=False)
+            await self._bridge_identity_cookies(
+                ctx, identity, assume_empty=True, overwrite=True)
+            yield ctx
+        finally:
+            if ctx is not None:
                 with suppress(Exception):
                     await ctx.close()
+            self._release_profile_lock(fresh_identity.key)
+            with suppress(Exception):
+                shutil.rmtree(profile)
 
 
 # 各平台 Cookie 顶域(子域如 creator./edith. 都吃顶域 cookie,一个就够)
 _COOKIE_DOMAIN = {
     "douyin": ".douyin.com",
     "xhs": ".xiaohongshu.com",
+    "rednote": ".rednote.com",
     "kuaishou": ".kuaishou.com",
     "shipinhao": ".weixin.qq.com",   # 视频号:finder 登录态(_finder_auth/sessionid)挂在 .weixin.qq.com
+    "tiktok": ".tiktok.com",
+    "bilibili": ".bilibili.com",
+    "instagram": ".instagram.com",
+    "twitter": ".x.com",
+    "facebook": ".facebook.com",
+    "youtube": ".youtube.com",
 }
 
 
 def cookie_string_to_state(cookie_str: str, platform: str = "douyin") -> str:
-    """把粘贴的 Cookie 串转成 Patchright storage_state JSON(兜底登录用)。"""
-    domain = _COOKIE_DOMAIN.get(platform, ".douyin.com")
+    """把粘贴的 Cookie 或会话 Token 串转成 Patchright storage_state JSON(兜底登录用)。"""
+    if platform == "twitter":
+        from ..platforms.twitter.protocol import (
+            build_twitter_storage_state,
+            parse_twitter_credential_input,
+        )
+        tw_cookies, _ = parse_twitter_credential_input(cookie_str)
+        if tw_cookies:
+            return build_twitter_storage_state(tw_cookies)
+    if platform == "facebook":
+        from ..platforms.facebook.protocol import (
+            build_facebook_storage_state,
+            parse_facebook_credential_input,
+        )
+        fb_cookies, _ = parse_facebook_credential_input(cookie_str)
+        if fb_cookies:
+            return build_facebook_storage_state(fb_cookies)
+    if platform == "youtube":
+        from ..platforms.youtube.protocol import (
+            build_youtube_storage_state,
+            parse_youtube_credential_input,
+        )
+        yt_cookies, _ = parse_youtube_credential_input(cookie_str)
+        if yt_cookies:
+            return build_youtube_storage_state(yt_cookies)
+    domains = (
+        [".x.com", ".twitter.com"]
+        if platform == "twitter"
+        else [_COOKIE_DOMAIN.get(platform, ".douyin.com")]
+    )
     cookies: List[Dict[str, Any]] = []
     for part in cookie_str.strip().split(";"):
         if "=" not in part:
@@ -1660,8 +2193,9 @@ def cookie_string_to_state(cookie_str: str, platform: str = "douyin") -> str:
         k, v = part.strip().split("=", 1)
         if not k:
             continue
-        cookies.append({
-            "name": k.strip(), "value": v.strip(),
-            "domain": domain, "path": "/",
-        })
+        for dom in domains:
+            cookies.append({
+                "name": k.strip(), "value": v.strip(),
+                "domain": dom, "path": "/",
+            })
     return json.dumps({"cookies": cookies, "origins": []})
